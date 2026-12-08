@@ -10,18 +10,18 @@ zero-beat 是集成与发布仓库，根目录管理 `go.work`、CI 与应用发
 | --- | --- |
 | zero-beat-core | 公开业务包、媒体类型、数据和同步 |
 | zero-beat-tui | zero-beat-tui/cmd/zero、终端界面、桌面音频和媒体控制 |
-| zero-beat-gui | 导入的 GUI 设计文档，未来 Flutter 与 RPC 入口 |
+| zero-beat-gui | Flutter GUI、RPC 入口与设计文档 |
 | zero-beat-site | VitePress 网站包、站点配置和文档生成脚本 |
 
-两个 Go module 分别为 `github.com/sheyiyuan/zero-beat-core` 和 `github.com/sheyiyuan/zero-beat-tui`。根 `go.work` 用于本地联调。GUI 目前没有 Go module；实现入口后再加入工作区。集成结构以主仓库的[模块迁移文档](https://github.com/Sheyiyuan/zero-beat/blob/main/docs/monorepo-and-sync.md)为准。
+共享核心、TUI 和 GUI 各有独立 Go module，根 `go.work` 用于本地联调。集成结构以主仓库的[模块迁移文档](https://github.com/Sheyiyuan/zero-beat/blob/main/docs/monorepo-and-sync.md)为准。
 
-core 不依赖 TUI、Bubble Tea、oto 或 DBus。完整 Session 门面和 Android 下载适配尚未实现；本轮保持原业务接口和桌面下载行为。GUI 将独立打包，Dart 包标识使用 zero_beat_gui。
+core 不依赖 TUI、Bubble Tea、oto 或 DBus。GUI 独立打包，Dart 包标识使用 `zero_beat_gui`。
 
 迁移清单：原 `internal/{app,bili,config,cover,download,downloader,instance,library,lrclib,lyrics,netease,player,source,store,sync}` 移到 core 的公开包；纯媒体类型归 core/media，键位解析与校验归 core/keymap。原 `cmd/zero`、`internal/{audio,control,desktop,sysmedia,tui}` 与嵌入图标包归 TUI；TUI/internal/keymap 只适配 Bubble Tea 按键。网站位于主仓库 zero-beat-site，用户文档从 TUI/GUI 子模块生成，主仓库 assets 提供品牌素材。
 
 ## 构建与发布
 
-**v0.8.0 未发布，等待 GUI 完成并通过联合验收后统一发布。** 当前改动归入 [0.8.0 更新说明](release-notes-v0.8.0.md)，本地构建版本标识不代表正式发版。以下命令和标签顺序供届时使用。
+TUI 应用由集成仓库打包，Android GUI 独立发布。 [v0.8.0 更新说明](release-notes-v0.8.0.md)
 
 - 所有命令统一从仓库根目录执行：`make help` 查看入口，`make check` 检查两个模块与文档，`make build` 输出 bin/zero。
 - `make verify` 汇总本地验收：`check`、独立模块消费、四平台 core 依赖检查、站点构建；真实设备与托管 Git 服务仍需单独验证。
@@ -30,9 +30,10 @@ core 不依赖 TUI、Bubble Tea、oto 或 DBus。完整 Session 门面和 Androi
 - `make check-modules` 在临时消费目录、GOWORK=off 下运行 test/vet/build。
 - `python3 scripts/check-core-deps.py` 检查 Linux、macOS、Windows、Android 的核心依赖和编译；这不是 GUI 平台功能验收。
 - 网易云依赖的第三方 replace 必须出现在每个消费模块，不能仅依赖 core 的 replace。
-- 首次模块版本配套使用 v0.8.0。待 GUI 完成后，在 core 仓库发布 `v0.8.0`，再在 TUI 仓库发布 `v0.8.0`；最后更新主仓库子模块指针并发布应用 `v0.8.0`。组件仓库根模块的标签不带目录前缀。后续版本同样先 core 后 TUI，最后应用标签。
-- 保持 zero 命令、zero_<version>_<os>_<arch> 安装资产和 releases/latest 入口。未来 GUI 发布须设为非 latest，不抢占 TUI 安装入口。
-- 源码安装路径改为 `github.com/sheyiyuan/zero-beat-tui/cmd/zero@版本`；旧根模块路径仅对应历史版本。
+- 先核对 `zero-beat-tui/go.mod` 固定的 core 版本是否包含本次所需的修复。若现有标签缺少修复，先发布新的 core 组件版本并更新 TUI 的模块依赖。
+- 确认依赖后给 TUI 仓库打 `vX.Y.Z` 标签，再更新主仓库子模块指针并创建同名的应用标签。组件仓库根模块使用不带目录前缀的标签。
+- TUI 继续使用 `zero` 命令、`zero_<version>_<os>_<arch>` 安装资产和 `releases/latest` 安装入口。GUI 使用自己的发布入口。
+- 独立构建时，在 `zero-beat-tui` 对应版本的源码目录运行 `GOWORK=off go build ./cmd/zero`。
 - 当前检出没有 .aur 目录；外部 AUR 源码包维护者需更新构建工作目录，二进制包继续使用原资产名。
 
 ## 同步配置

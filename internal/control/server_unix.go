@@ -3,9 +3,11 @@
 package control
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -27,13 +29,19 @@ func SocketPath(dir string) string {
 type Server struct {
 	ln   net.Listener
 	path string
-	send func(tea.Msg)
-	done chan struct{}
+	rpc  *RPC
+	ctx  context.Context
+	stop context.CancelFunc
 	once sync.Once
 }
 
 // Listen 在 dir 下监听控制端点；send 通常是 tea.Program.Send。
-func Listen(dir string, send func(tea.Msg)) (*Server, error) {
+func Listen(dir string, send func(tea.Msg), events *EventLog) (*Server, error) {
+	return ListenRPC(dir, NewRPC(send, events))
+}
+
+// ListenRPC shares a dispatcher with the other local transports.
+func ListenRPC(dir string, rpc *RPC) (*Server, error) {
 	path := SocketPath(dir)
 	// 崩溃或强杀会留下 socket 文件，监听前先清掉。
 	_ = os.Remove(path)
@@ -46,10 +54,11 @@ func Listen(dir string, send func(tea.Msg)) (*Server, error) {
 		_ = os.Remove(path)
 		return nil, fmt.Errorf("control: 设置控制端点权限: %w", err)
 	}
-	return &Server{ln: ln, path: path, send: send, done: make(chan struct{})}, nil
+	ctx, stop := context.WithCancel(context.Background())
+	return &Server{ln: ln, path: path, rpc: rpc, ctx: ctx, stop: stop}, nil
 }
 
-// Serve 接受控制连接；每个连接处理一个请求后断开。
+// Serve 接受控制连接；只有实时事件请求会保持连接。
 func (s *Server) Serve() {
 	if s == nil {
 		return
@@ -65,48 +74,68 @@ func (s *Server) Serve() {
 
 func (s *Server) handle(conn net.Conn) {
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = conn.SetReadDeadline(time.Now().Add(DefaultTimeout))
 
+	var message json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(conn, MaxRPCMessage)).Decode(&message); err != nil {
+		writeResponse(conn, Reply{Err: "请求格式错误: " + err.Error()})
+		return
+	}
+	var header struct {
+		JSONRPC json.RawMessage `json:"jsonrpc"`
+		Method  json.RawMessage `json:"method"`
+	}
+	if err := json.Unmarshal(message, &header); err == nil && (len(header.JSONRPC) != 0 || len(header.Method) != 0) {
+		s.serveRPC(conn, message)
+		return
+	}
 	var wr wireRequest
-	if err := json.NewDecoder(conn).Decode(&wr); err != nil {
+	if err := json.Unmarshal(message, &wr); err != nil {
 		writeResponse(conn, Reply{Err: "请求格式错误: " + err.Error()})
 		return
 	}
 	kind := Kind(wr.Kind)
+	if kind == KindEvents {
+		s.serveEvents(conn, wr.After, wr.Follow)
+		return
+	}
 	if !validKind(kind) {
 		writeResponse(conn, Reply{Err: fmt.Sprintf("未知控制请求 %q", wr.Kind)})
 		return
 	}
 
 	req := Request{
-		Kind:  kind,
-		Key:   wr.Key,
-		Text:  wr.Text,
-		Force: wr.Force,
-		Reply: make(chan Reply, 1),
+		Kind:       kind,
+		Key:        wr.Key,
+		Text:       wr.Text,
+		Force:      wr.Force,
+		PlaylistID: wr.PlaylistID,
+		Reply:      make(chan Reply, 1),
 	}
-	select {
-	case <-s.done:
+	if s.ctx.Err() != nil {
 		writeResponse(conn, Reply{Err: "实例已退出"})
 		return
-	default:
 	}
-
+	if s.rpc.send == nil {
+		writeResponse(conn, Reply{Err: "播放会话不可用"})
+		return
+	}
 	// Program.Send 在 Run 开始前会阻塞，所以放到 goroutine 里。
-	go s.send(req)
+	go s.rpc.send(req)
 
 	var reply Reply
 	select {
 	case reply = <-req.Reply:
 	case <-time.After(replyTimeout):
 		reply.Err = "TUI 未响应（可能正在处理其它操作）"
-	case <-s.done:
+	case <-s.ctx.Done():
 		reply.Err = "实例已退出"
 	}
 	writeResponse(conn, reply)
 }
 
 func writeResponse(conn net.Conn, reply Reply) {
+	_ = conn.SetWriteDeadline(time.Now().Add(DefaultTimeout))
 	resp := Response{
 		OK:    reply.Err == "",
 		Error: reply.Err,
@@ -122,7 +151,7 @@ func (s *Server) Close() {
 		return
 	}
 	s.once.Do(func() {
-		close(s.done)
+		s.stop()
 		_ = s.ln.Close()
 		_ = os.Remove(s.path)
 	})
@@ -130,13 +159,9 @@ func (s *Server) Close() {
 
 // Call 向运行中的实例发一个请求并等待回应。
 func Call(dir string, req Request, timeout time.Duration) (Reply, error) {
-	conn, err := net.DialTimeout("unix", SocketPath(dir), timeout)
+	conn, err := dialControl(context.Background(), dir, timeout)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) ||
-			errors.Is(err, syscall.ECONNREFUSED) {
-			return Reply{}, ErrNotRunning
-		}
-		return Reply{}, fmt.Errorf("control: 连接实例: %w", err)
+		return Reply{}, err
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
@@ -153,4 +178,16 @@ func Call(dir string, req Request, timeout time.Duration) (Reply, error) {
 		reply.Err = "实例拒绝了请求"
 	}
 	return reply, nil
+}
+
+func dialControl(ctx context.Context, dir string, timeout time.Duration) (net.Conn, error) {
+	dialer := net.Dialer{Timeout: timeout}
+	conn, err := dialer.DialContext(ctx, "unix", SocketPath(dir))
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
+		return nil, ErrNotRunning
+	}
+	if err != nil {
+		return nil, fmt.Errorf("control: 连接实例: %w", err)
+	}
+	return conn, nil
 }

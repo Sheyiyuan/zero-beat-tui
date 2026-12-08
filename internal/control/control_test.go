@@ -30,7 +30,7 @@ func TestCallRoundTrip(t *testing.T) {
 			}
 		}
 		req.Reply <- Reply{Frame: "frame:" + req.Key, State: json.RawMessage(`{"view":"曲库"}`)}
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,7 +62,7 @@ func TestCallRoundTrip(t *testing.T) {
 
 func TestCallRejectsUnknownKind(t *testing.T) {
 	dir := t.TempDir()
-	srv, err := Listen(dir, func(tea.Msg) {})
+	srv, err := Listen(dir, func(tea.Msg) {}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -97,7 +97,7 @@ func TestListenCleansStaleSocketAndPerms(t *testing.T) {
 	if err := os.WriteFile(path, []byte("stale"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	srv, err := Listen(dir, func(tea.Msg) {})
+	srv, err := Listen(dir, func(tea.Msg) {}, nil)
 	if err != nil {
 		t.Fatalf("残留 socket 文件应被清理: %v", err)
 	}

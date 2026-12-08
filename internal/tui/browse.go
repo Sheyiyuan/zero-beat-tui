@@ -45,6 +45,17 @@ func (m *Model) browseSource(id source.ID) source.Browser {
 	b, _ := s.(source.Browser)
 	return b
 }
+
+func (m *Model) neteaseRadioRoot() (source.BrowseEntry, bool) {
+	if browser := m.browseSource(source.NetEase); browser != nil {
+		for _, root := range browser.BrowseRoots() {
+			if root.Ref.Source == source.NetEase && root.Ref.Kind == source.BrowseRadios {
+				return root, true
+			}
+		}
+	}
+	return source.BrowseEntry{}, false
+}
 func (m *Model) openProfiles(song store.Song) tea.Cmd {
 	m.closeBrowse()
 	return m.enterProfiles(song)
@@ -257,7 +268,7 @@ func (m *Model) handleBrowseKey(key tea.Key) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Code == tea.KeyEnter || m.match(keymap.PlaySelected, key):
 		song = m.ensureStored(song)
-		m.withController(func(p *player.Controller) { p.SetIndex(p.Enqueue(song)) })
+		m.withQueueChange("enqueue", func(p *player.Controller) { p.SetIndex(p.Enqueue(song)) })
 		m.queueCursor = m.queueIdx
 		m.setPlayingPlaylist("")
 		m.persistQueue()
@@ -276,6 +287,8 @@ func (m *Model) handleBrowseKey(key tea.Key) (tea.Model, tea.Cmd) {
 		return m, m.openAddSongPicker(song)
 	case m.match(keymap.Comments, key):
 		return m, m.openComments(song)
+	case m.match(keymap.Related, key) && m.supportsContent(song, contentRelated):
+		return m, m.openRelated(song)
 	}
 	return m, nil
 }
@@ -343,7 +356,18 @@ func (m *Model) browseLines() []string {
 		status = "加载失败：" + contentOneLine(b.err)
 	}
 	hint := "enter 打开/播放 · " + m.firstKey(keymap.Enqueue) + " 队列 · " + m.firstKey(keymap.PlayNext) + " 下一首 · " + m.firstKey(keymap.AddPlaylist) + " 歌单"
-	out = append(out, boxLine(truncate(status, tw), inner), boxLine(truncate(hint, tw), inner), boxLine(truncate(m.firstKey(keymap.Profiles)+" 当前作者 · "+m.firstKey(keymap.Comments)+" 评论 · r 重试/刷新 · esc 关闭", tw), inner), boxBottom(w))
+	contentHint := m.firstKey(keymap.Profiles) + " 当前作者"
+	if cursor < len(b.result.Entries) && b.result.Entries[cursor].Track != nil {
+		song := app.SongFromTrack(*b.result.Entries[cursor].Track)
+		if m.supportsContent(song, contentComments) {
+			contentHint += " · " + m.firstKey(keymap.Comments) + " 评论"
+		}
+		if m.supportsContent(song, contentRelated) {
+			contentHint += " · " + m.firstKey(keymap.Related) + " 推荐"
+		}
+	}
+	contentHint += " · " + m.firstKey(keymap.Refresh) + " 重试/刷新 · esc 关闭"
+	out = append(out, boxLine(truncate(status, tw), inner), boxLine(truncate(hint, tw), inner), boxLine(truncate(contentHint, tw), inner), boxBottom(w))
 	return out
 }
 func (m *Model) browsePaletteAction(action paletteAction) (tea.Cmd, bool) {

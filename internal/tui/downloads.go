@@ -8,7 +8,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"github.com/sheyiyuan/zero-beat-core/download"
-	"github.com/sheyiyuan/zero-beat-core/player"
 	"github.com/sheyiyuan/zero-beat-core/store"
 	"github.com/sheyiyuan/zero-beat-tui/internal/keymap"
 )
@@ -160,7 +159,7 @@ func (m *Model) deleteDownloadFile(id string) tea.Cmd {
 		return m.removeDownloadRecord(id)
 	}
 	if m.current != nil && m.current.ID == id {
-		m.withController(func(c *player.Controller) { c.Stop() })
+		m.stopPlayback("download_removed")
 	}
 	if err := os.Remove(item.entry.Download.Path); err != nil && !os.IsNotExist(err) {
 		m.setError(err)

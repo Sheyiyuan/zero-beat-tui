@@ -5,14 +5,17 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/sheyiyuan/zero-beat-core/app"
+	"github.com/sheyiyuan/zero-beat-core/config"
 	"github.com/sheyiyuan/zero-beat-core/lrclib"
 	"github.com/sheyiyuan/zero-beat-core/source"
 	"github.com/sheyiyuan/zero-beat-core/store"
+	"github.com/sheyiyuan/zero-beat-tui/internal/control"
 )
 
 // runLibrary 是 `zero library` 的入口：本地文件夹歌单的增删与重扫。
@@ -36,6 +39,7 @@ func runLibrary(args []string) error {
 		if err != nil {
 			return err
 		}
+		notifyTUILibrary("")
 		fmt.Printf("已添加文件夹歌单：%s（%s）\n", playlist.Title, playlist.RootPath)
 		printScan(scan)
 		return nil
@@ -49,10 +53,19 @@ func runLibrary(args []string) error {
 		if err != nil {
 			return err
 		}
+		before, beforeErr := st.PlaylistSongs(playlist.ID)
 		scan, err := svc.RescanLibrary(playlist.ID)
 		if err != nil {
 			return err
 		}
+		after, afterErr := st.PlaylistSongs(playlist.ID)
+		changedPlaylist := ""
+		if beforeErr == nil && afterErr == nil && len(before) == len(after) &&
+			!slices.EqualFunc(before, after, func(a, b store.Song) bool { return a.ID == b.ID }) {
+			// 歌单数量相同，TUI 需要知道重扫时的曲目顺序或成员变更。
+			changedPlaylist = playlist.ID
+		}
+		notifyTUILibrary(changedPlaylist)
 		printScan(scan)
 		return nil
 	case "remove", "rm":
@@ -62,11 +75,20 @@ func runLibrary(args []string) error {
 		if err := st.DeletePlaylist(args[1]); err != nil {
 			return err
 		}
+		notifyTUILibrary("")
 		fmt.Printf("已移除文件夹歌单 %s（音频文件未删除）\n", args[1])
 		return nil
 	default:
 		fmt.Fprintln(os.Stderr, libraryUsage)
 		return fmt.Errorf("未知 library 子命令 %q", args[0])
+	}
+}
+
+// notifyTUILibrary 在写库完成后请求刷新。CLI 可在没有 TUI 时独立工作。
+func notifyTUILibrary(playlistID string) {
+	dir, err := config.DataDir()
+	if err == nil {
+		_, _ = control.Call(dir, control.Request{Kind: control.KindLibraryChanged, PlaylistID: playlistID}, time.Second)
 	}
 }
 

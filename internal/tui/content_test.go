@@ -95,6 +95,54 @@ func TestContentEntrypointsAndCapabilities(t *testing.T) {
 	}
 }
 
+func TestContentCommandsInPaletteUseTheMatchingViewTarget(t *testing.T) {
+	m, _ := contentFixture()
+	m.libraryFocus, m.songIdx = focusSongs, 1
+	for _, tc := range []struct {
+		view view
+		text string
+		kind contentKind
+		song store.Song
+	}{
+		{viewLibrary, "评论区", contentComments, m.songs[1]},
+		{viewLyrics, "相关推荐", contentRelated, *m.current},
+	} {
+		m.view = tc.view
+		contentText(m, "N")
+		contentText(m, tc.text)
+		cmd := contentKey(m, tea.Key{Code: tea.KeyEnter})
+		if cmd == nil || m.content == nil || m.content.kind != tc.kind || m.content.song.ID != tc.song.ID {
+			t.Fatalf("palette command %q selected %+v", tc.text, m.content)
+		}
+		m.Update(cmd())
+		contentKey(m, tea.Key{Code: tea.KeyEscape})
+	}
+	m.view, m.libraryFocus = viewLibrary, focusPlaylists
+	m.openPalette()
+	for _, item := range m.paletteItems() {
+		if item.action == palComments || item.action == palRelated {
+			t.Fatalf("no content command should appear without a selected song: %+v", item)
+		}
+	}
+}
+
+func TestNetEaseProgramOffersCommentsAndNoRelatedAction(t *testing.T) {
+	m, src := contentFixture()
+	src.fakeSource.id = source.NetEase
+	m.sources = source.NewRegistry(src)
+	program := store.NormalizeSong(store.Song{Source: string(source.NetEase), RemoteID: "program:42", Title: "节目"})
+	if !m.supportsContent(program, contentComments) || m.supportsContent(program, contentRelated) {
+		t.Fatal("NetEase programs offer comments, with no similar-song feature")
+	}
+	m.Update(m.openComments(program)())
+	if strings.Contains(m.View().Content, "Tab 相关推荐") || contentKey(m, tea.Key{Code: tea.KeyTab}) != nil {
+		t.Fatal("comment panel offered an unavailable content switch")
+	}
+	if cmd := m.openRelated(program); cmd != nil || !strings.Contains(m.content.err, "所属电台") {
+		t.Fatal("direct recommendation command should point to the program's radio")
+	}
+}
+
 func TestContentPaginationRetryAndStaleResponses(t *testing.T) {
 	m, s := contentFixture()
 	first := m.openComments(m.songs[0])

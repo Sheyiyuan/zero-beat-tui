@@ -10,9 +10,9 @@
 
 > 这个项目延续了 [Half Beat Player](https://github.com/Sheyiyuan/Half-Beat-Player) 在电脑上听 B 站视频的初衷，界面和交互也参考了 [go-musicfox](https://github.com/go-musicfox/go-musicfox)。欢迎提交 issue 和 PR。
 
-> **v0.7.0 已发布。** 这个版本加入本地音乐库（文件夹即只读歌单）、本地歌词识别与歌词来源手动绑定，并把同步仓库升级到 v2（仅本机数据不再进仓库）。多设备用户请先升级所有设备再同步。改动见 [v0.7.0 发布说明](docs/release-notes-v0.7.0.md)，更远的计划见 [ROADMAP.md](ROADMAP.md)。
-
-> **v0.8.0 开发中，未发布。** 下列评论、相关推荐、主页、播客电台与登录态同步开关等新能力已在本地 TUI 接入，等待 GUI 完成并通过联合验收后统一发布。安装正式版暂不包含这些改动；进展见 [v0.8.0 更新说明](docs/release-notes-v0.8.0.md)。
+> **安装脚本跟随最新正式版。** [GitHub Releases](https://github.com/Sheyiyuan/zero-beat/releases/latest)
+>
+> **TUI v0.8.0** 加入评论、相关推荐、用户和歌手主页、网易云播客／电台，以及供脚本和 AI 使用的本机接口。 [v0.8.0 更新说明](docs/release-notes-v0.8.0.md)
 
 ---
 
@@ -23,8 +23,8 @@
 - **歌单随你**：收藏夹和远端歌单按需导入，本地歌单想新建、改名、增删都行；混合歌单还能引用多个歌单再追加自己的曲目。文件夹歌单与「仅本机歌单」留在本机，不进同步。
 - **播放顺心**：优先无损或高音质，支持播放片段、全局/单曲音量补偿、自动响度均衡、睡眠定时；退出再打开，接着上次的地方继续听。
 - **歌词跟上**：平台歌词、本地 `.lrc` 与内嵌歌词、LRCLIB 依次兜底；匹配不准时按 `B` 手动指定平台、LRCLIB、本地文件或另一首本机曲目，逐行高亮，偏移跟着当前歌词来源走。
-- **评论和推荐**：选中歌曲后 `i` 看评论、`I` 看相关推荐；支持 B 站视频和网易云歌曲，长评论可滚动阅读，推荐可直接播放或加入队列。
-- **主页和播客**：`u` 查看当前播放曲目的作者，多位先选择、单人直接进入；评论区 `O` 进入评论作者主页。`N` →「网易云播客 / 电台」浏览与播放节目，也可打开用户公开歌单和主页链接。
+- **评论和推荐**。选中 B 站视频或网易云歌曲后，按 `i` 看评论、按 `I` 看相关推荐，也可以在 `N` 命令面板里搜索。推荐可按 `enter` 播放、`E` 入队或 `e` 排为下一首。网易云播客节目也可查看评论。
+- **主页和播客**。按 `u` 查看当前播放曲目的作者，在评论区按 `O` 打开评论作者主页。点击页头的页面名或打开 `N` 命令面板，再选「网易云播客 / 电台」，即可浏览节目并播放或入队。`N` 也能直接打开主页和电台链接。
 - **下载后离线听**：界面里批量下载、统一管理，也可以命令行下；下载文件无损封装、带好歌曲信息，已下载的歌优先播本地。
 - **多台设备同步**：歌单、键位、歌词偏移、歌词绑定存进你自己的 git 仓库，登录态同步默认关闭、手动开启后加密同步，冲突时逐项选保留哪边，平时自动同步。文件夹歌单、仅本机歌单与本地歌词绑定不会进仓库。
 - **融入系统**：Linux 下接入系统媒体面板和媒体键，桌面也能控制播放；内置红蓝两套配色、深浅模式跟随终端，颜色和快捷键都可以自定义。
@@ -54,15 +54,39 @@
 
 ## 快速开始
 
+### 安装正式版
+
+Linux 和 macOS 提供 amd64、arm64 二进制。先安装 `ffmpeg`，再运行安装脚本。
+
 ```bash
 curl -fsSLO https://github.com/Sheyiyuan/zero-beat/releases/latest/download/install.sh
 sh install.sh
 zero
 ```
 
-装完还需要系统 `ffmpeg` 负责音频解码。进界面后按 `L` 扫码登录，`f` 导入歌单，`enter` 播放；想先看看界面长什么样，跑 `zero demo` 就行。
+Arch Linux 可用 AUR 的 `zero-beat-bin` 安装正式版，或用 `zero-beat-git` 跟随源码构建。Windows 有 amd64、arm64 交叉编译 ZIP。准备好 `ffmpeg` 后，在 PowerShell 进入解压目录并运行 `.\zero.exe`。 [安装与依赖](docs/guide/install.md)
 
-官方支持 Linux 和 macOS，Arch 有 AUR 包 `zero-beat-bin`（预编译二进制）与 `zero-beat-git`（跟随 main 源码构建）；Windows 提供了 zip 包，需要自己准备好 ffmpeg 和终端环境。
+### 运行当前源码
+
+安装 Go 1.26.10 或更新版本和 `ffmpeg`，然后从集成仓库构建。
+
+```bash
+git clone --recurse-submodules https://github.com/Sheyiyuan/zero-beat.git
+cd zero-beat
+make build
+./bin/zero
+```
+
+进界面后按 `L` 扫码登录，按 `f` 导入歌单，按 `enter` 播放。可以用 `./bin/zero demo` 预览界面。
+
+## 本机控制与 MCP（v0.8.0）
+
+- **Unix socket**。Linux 和 macOS 上，TUI 运行时可用 `zero rpc player.state` 查当前曲目和进度，也可通过同一接口执行播放、暂停和入队。
+- **播放事件**。用 `zero events --follow --json` 实时接收换歌、播完、暂停、播放模式、队列和歌单变化。保存最后处理完的游标，重连时通过 `--after` 补读。
+- **MCP**。把客户端的 `command` 设为 `zero` 的绝对路径，`args` 设为 `["mcp"]`。它通过本机 Unix socket 读取状态、评论和推荐，浏览播客、控制播放，并按游标读取事件。配套 Zero Events skill 位于集成仓库的 `skills/zero-events/`。
+- **WebSocket**。默认关闭，使用 `zero tui --ws` 才会在 `127.0.0.1` 开启。它提供相同的查询、命令和事件协议，连接时使用只读或控制令牌。
+
+[CLI 与接入说明](docs/reference/cli.md#结构化控制) · [MCP 配置](docs/reference/cli.md#mcp-接入)
 
 ## 文档
 

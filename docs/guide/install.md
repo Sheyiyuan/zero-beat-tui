@@ -22,11 +22,11 @@ sh install.sh
 默认安装到 `~/.local/bin`。如果该目录不在 `PATH` 里，脚本会识别登录 shell（bash / zsh / fish / sh）并写入对应的配置文件，免去手动改环境变量；不想改动配置文件可加 `--no-path`。也可指定版本/前缀：
 
 ```bash
-VERSION=v0.7.0 sh install.sh
+VERSION=v0.7.2 sh install.sh   # 指定已发布的版本
 sudo sh install.sh --prefix /usr/local
 ```
 
-脚本会校验 release 的 SHA256，并检查 `ffmpeg`；缺失时打印对应包管理器的安装命令。卸载用 `sh install.sh --uninstall`，会同时移除脚本写入的 PATH 配置与桌面菜单入口。
+脚本会校验 release 的 SHA256，并检查 `ffmpeg`；缺失时打印对应包管理器的安装命令。用 `zero --version` 确认已安装版本。卸载用 `sh install.sh --uninstall`，会同时移除脚本写入的 PATH 配置与桌面菜单入口。
 
 ## Arch Linux（AUR）
 
@@ -40,7 +40,8 @@ AUR 提供两个包（互相冲突，装一个即可）；打包文件不在当�
 ## 从源码
 
 ```bash
-git clone https://github.com/Sheyiyuan/zero-beat && cd zero-beat
+git clone --recurse-submodules https://github.com/Sheyiyuan/zero-beat.git
+cd zero-beat
 make build          # 产出 bin/zero
 ./bin/zero          # 进终端界面
 ```

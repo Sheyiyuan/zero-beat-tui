@@ -6,10 +6,12 @@ import (
 	"testing"
 	"time"
 
+	tea "charm.land/bubbletea/v2"
 	"github.com/sheyiyuan/zero-beat-core/app"
 	"github.com/sheyiyuan/zero-beat-core/lyrics"
 	"github.com/sheyiyuan/zero-beat-core/source"
 	"github.com/sheyiyuan/zero-beat-core/store"
+	"github.com/sheyiyuan/zero-beat-tui/internal/audio"
 )
 
 type fakeSource struct {
@@ -291,6 +293,43 @@ func TestResolveDispatchesToSource(t *testing.T) {
 	}
 	if msg.startAt != 5*time.Second {
 		t.Fatalf("起始位置丢失: %v", msg.startAt)
+	}
+}
+
+func TestRestoredTrackRepairsMetadataAfterPlaybackStarts(t *testing.T) {
+	m := testLibraryRPCModel(t)
+	bare := source.Track{Source: source.NetEase, ExternalID: "34", Page: 1}
+	m.sources = source.NewRegistry(playerRPCMetadataSource{
+		fakeSource: &fakeSource{id: source.NetEase, resolved: source.Resolved{
+			Track: bare, Stream: source.Stream{URL: "test"},
+		}},
+		details: func(_ context.Context, ref source.Ref) (source.Track, error) {
+			details := bare
+			details.ExternalID = ref.ExternalID
+			details.Title, details.Artist, details.Duration = "推荐曲", "歌手", 242
+			return details, nil
+		},
+	})
+	song, err := m.store.UpsertSong(app.SongFromTrack(bare))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Update(queueRestoredMsg{songs: []store.Song{song}, position: 5 * time.Second})
+	_, afterStart := m.Update(m.playSongCmdAt(*m.current, m.position, 0)())
+	if m.state != audio.StatePlaying || m.current == nil || m.current.Title != "" || m.position != 5*time.Second {
+		t.Fatalf("should resume immediately at the saved position: %+v", m.playerState())
+	}
+	for _, command := range afterStart().(tea.BatchMsg) {
+		if details, ok := command().(playingTrackDetailsMsg); ok {
+			m.Update(details)
+		}
+	}
+	stored, err := m.store.Song(song.ID)
+	if err != nil || stored.Title != "推荐曲" || stored.Artist != "歌手" || stored.Duration != 242 {
+		t.Fatalf("stored metadata was not repaired: %+v, %v", stored, err)
+	}
+	if m.queue[0].Title != stored.Title || m.current.Title != stored.Title || m.current.Artist != stored.Artist || m.duration != 242*time.Second {
+		t.Fatalf("playing metadata was not repaired: %+v", m.playerState())
 	}
 }
 

@@ -383,3 +383,54 @@ func TestBrowsePaletteAndCommentAuthor(t *testing.T) {
 		t.Fatal("comment author target lost")
 	}
 }
+
+func TestNetEaseRadioInPageMenuAndPalette(t *testing.T) {
+	m, src := browseFixture()
+	m.openPageMenu(6, 1)
+	if menuHasAct(m.menu, actRadio) {
+		t.Fatal("NetEase radio should require the NetEase browse root")
+	}
+	src.fakeSource.id = source.NetEase
+	m.sources = source.NewRegistry(src)
+	m.width, m.height = 40, 12
+	m.openPageMenu(6, 1)
+	assertFrame(t, m.View().Content, m.width, m.height)
+	idx := len(navPages)
+	if len(m.menu.items) != idx+1 || m.menu.items[idx].act != actRadio || !strings.Contains(m.View().Content, "测试电台") {
+		t.Fatalf("radio is missing from the page menu: %+v", m.menu.items)
+	}
+	contentText(m, "4")
+	if m.view != viewQueue || m.menu != nil {
+		t.Fatal("existing page numbers should still work")
+	}
+	m.openPageMenu(6, 1)
+	x, y, _, _, _ := m.menuLayout()
+	_, cmd := m.Update(tea.MouseClickMsg{X: x + 2, Y: y + 1 + idx, Button: tea.MouseLeft})
+	want := source.BrowseRef{Source: source.NetEase, Kind: source.BrowseRadios}
+	if cmd == nil || m.browse == nil || m.browse.ref != want || m.menu != nil {
+		t.Fatalf("radio menu selected %+v", m.browse)
+	}
+	m.Update(cmd())
+	contentKey(m, tea.Key{Code: tea.KeyEscape})
+	contentText(m, "N")
+	contentText(m, "测试电台")
+	cmd = contentKey(m, tea.Key{Code: tea.KeyEnter})
+	if cmd == nil || m.browse == nil || m.browse.ref != want {
+		t.Fatalf("radio palette selected %+v", m.browse)
+	}
+}
+
+func TestBrowseRelatedReturnsToSelectedEntry(t *testing.T) {
+	m, src := browseFixture()
+	m.Update(m.openBrowse(source.BrowseRef{Source: src.ID(), Kind: source.BrowseArtist, ID: "12"})())
+	previous := m.browse
+	cmd := contentText(m, "I")
+	if cmd == nil || m.content == nil || m.content.kind != contentRelated || m.content.song.RemoteID != "track-12-1" {
+		t.Fatalf("unexpected related target: %+v", m.content)
+	}
+	m.Update(cmd())
+	contentKey(m, tea.Key{Code: tea.KeyEscape})
+	if m.browse != previous || m.content != nil {
+		t.Fatal("related content should return to the same browse entry")
+	}
+}

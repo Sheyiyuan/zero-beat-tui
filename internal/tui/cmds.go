@@ -19,8 +19,8 @@ import (
 	"github.com/sheyiyuan/zero-beat-core/player"
 	"github.com/sheyiyuan/zero-beat-core/source"
 	"github.com/sheyiyuan/zero-beat-core/store"
-	"github.com/sheyiyuan/zero-beat-tui/internal/audio"
 	"github.com/sheyiyuan/zero-beat-core/sysmedia"
+	"github.com/sheyiyuan/zero-beat-tui/internal/audio"
 )
 
 type tickMsg struct{}
@@ -79,6 +79,11 @@ type streamMsg struct {
 	retry   int
 	request int
 	err     error
+}
+
+type playingTrackDetailsMsg struct {
+	songID  string
+	details source.Track
 }
 
 type prefetchMsg struct {
@@ -283,14 +288,26 @@ func (m *Model) playLocalSongCmdAt(song store.Song, startAt time.Duration, retry
 }
 
 func (m *Model) playSongCmdAtMode(song store.Song, startAt time.Duration, retry int, localOnly bool) tea.Cmd {
+	if retry == 0 {
+		m.cancelPlaybackRequest("superseded")
+	} else {
+		m.releasePlaybackResolver()
+	}
 	var request int
 	m.withController(func(c *player.Controller) {
 		request, song = c.BeginPlay(song, startAt, retry)
 	})
+	m.beginPlaybackRequest(song, request, retry, true)
 	svc, quality := m.service(), m.quality
 	preferLocal := retry == 0
+	parent := m.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	resolveCtx, release := context.WithCancel(parent)
+	m.resolveCancel = release
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(resolveCtx, 30*time.Second)
 		defer cancel()
 		if localOnly && preferLocal && svc.LocalFirstEnabled() {
 			if stream, ok := svc.LocalStream(song); ok {
@@ -299,6 +316,25 @@ func (m *Model) playSongCmdAtMode(song store.Song, startAt time.Duration, retry 
 		}
 		resolved, stream, err := svc.ResolveWithLocal(ctx, song, quality, preferLocal && !localOnly)
 		return streamMsg{song: resolved, stream: stream, startAt: startAt, retry: retry, request: request, err: err}
+	}
+}
+
+// Repair previously saved bare tracks after playback has started.
+func (m *Model) playingTrackDetailsCmd(song store.Song) tea.Cmd {
+	reader, ref := playerTrackDetailsReader(m.sources, song)
+	if reader == nil {
+		return nil
+	}
+	ctx := m.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return func() tea.Msg {
+		details := readPlayerTrackDetails(ctx, reader, ref)
+		if details.ExternalID == "" || ctx.Err() != nil {
+			return nil
+		}
+		return playingTrackDetailsMsg{songID: song.ID, details: details}
 	}
 }
 

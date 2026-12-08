@@ -38,6 +38,8 @@ const (
 	palBrowseLink       paletteAction = "browse-link"
 	palProfiles         paletteAction = "profiles"
 	palSelectedProfiles paletteAction = "selected-profiles"
+	palComments         paletteAction = "comments"
+	palRelated          paletteAction = "related"
 )
 
 type paletteItem struct {
@@ -84,6 +86,14 @@ func (m *Model) paletteItems() []paletteItem {
 		{palProfiles, "当前播放的作者主页", "多位作者先选择，只有一位直接进入"},
 		{palSelectedProfiles, "选中歌曲的歌手 / 用户主页", "浏览选中歌曲的关联主页"},
 		{palBrowseLink, "打开主页 / 电台链接", "粘贴网易云歌手、用户、电台或 B 站空间链接"},
+	}
+	if song, ok := m.selectedContentSong(); ok {
+		if m.supportsContent(song, contentComments) {
+			items = append(items, paletteItem{palComments, "选中曲目的评论区", "浏览并翻页"})
+		}
+		if m.supportsContent(song, contentRelated) {
+			items = append(items, paletteItem{palRelated, "选中曲目的相关推荐", "播放、加入队列或歌单"})
+		}
 	}
 	if m.sources != nil {
 		for _, src := range m.sources.All() {
@@ -217,6 +227,10 @@ func (m *Model) runPaletteAction(action paletteAction) tea.Cmd {
 		return m.openCurrentProfiles()
 	case palSelectedProfiles:
 		return m.openSelectedProfiles()
+	case palComments:
+		return m.openSelectedContent(contentComments)
+	case palRelated:
+		return m.openSelectedContent(contentRelated)
 	case palBrowseLink, palBlank, palLocalOnly, palAddFolder, palSetFolderRoot:
 		m.palette = &paletteState{mode: paletteName, action: action}
 		return nil
@@ -502,8 +516,15 @@ func overlayBoxAt(frame []string, box []string, left, top, width, height int) []
 		base := padRight(frame[y], width)
 		before := padRight(ansi.Cut(base, 0, left), left)
 		after := ""
-		if left+bw < width {
-			after = ansi.Cut(base, left+bw, width)
+		if right := left + bw; right < width {
+			remaining := width - right
+			after = ansi.Cut(base, right, width)
+			// A wide character crossing the edge must be hidden behind the box.
+			for visWidth(after) > remaining {
+				right++
+				after = ansi.Cut(base, right, width)
+			}
+			after = padLeft(after, remaining)
 		}
 		frame[y] = before + padRight(line, bw) + after
 	}

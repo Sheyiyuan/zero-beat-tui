@@ -52,6 +52,7 @@ const (
 	actComments
 	actRelated
 	actProfiles
+	actRadio
 )
 
 type menuItem struct {
@@ -185,7 +186,7 @@ func (m *Model) handleMenuKey(key tea.Key) (tea.Model, tea.Cmd) {
 		return m.applyMenu()
 	}
 	if m.menu.kind == menuPage && len(key.Text) == 1 {
-		if n := int(key.Text[0] - '1'); n >= 0 && n < len(m.menu.items) {
+		if n := int(key.Text[0]) - int('1'); n >= 0 && n < 9 && n < len(m.menu.items) {
 			m.menu.idx = n
 			return m.applyMenu()
 		}
@@ -308,6 +309,11 @@ func (m *Model) runMenuAction(menu menuState, item menuItem) (tea.Model, tea.Cmd
 		return m, m.openProfiles(menu.song)
 	case actRelated:
 		return m, m.openRelated(menu.song)
+	case actRadio:
+		if root, ok := m.neteaseRadioRoot(); ok {
+			return m, m.openBrowse(root.Ref)
+		}
+		return m, nil
 	case actPlaylistPlay:
 		return m, m.playPlaylistFromMenu(menu.playlistIdx)
 	case actPlaylistRefresh:

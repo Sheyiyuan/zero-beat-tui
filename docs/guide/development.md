@@ -35,20 +35,24 @@ CI（GitHub Actions `ci.yml`）在 push 到 main 与 PR 上执行：gofmt、`mak
 
 ## 发布
 
-**当前 v0.8.0 未发布，等待 GUI 完成并通过联合验收后统一发布。** 开发期可继续构建和回归，暂不打发布标签或上传安装包。已完成范围见 [0.8.0 更新说明](../release-notes-v0.8.0.md)。
+TUI 的模块标签和应用安装包由以下流程发布。Android GUI 使用独立的发布入口。 [v0.8.0 更新说明](../release-notes-v0.8.0.md)
 
 ```bash
 make check
 go -C zero-beat-core test -race ./...
 go -C zero-beat-tui test -race ./...
 make check-modules
-# 发布顺序：core 模块标签 → TUI 模块标签 → 应用 vX.Y.Z 标签
+make site-build
+make release-check
+# 先核对 core 依赖版本，再准备 TUI 模块标签和应用 vX.Y.Z 标签
 # 版本规则见 ../monorepo-and-sync.md
 ```
 
 发布前手工过一遍：本地文件夹歌单的添加/重扫/更换目录、下载目录复用身份、本地歌词的编码与翻译、`B` 绑定与失效降级、offset 随来源、双设备同步 v2 的仅本机数据保留；以及登录态过期后的自动退出与歌单冻结、单曲补偿、自动响度均衡、双设备首次加入、SSH/HTTPS 切换、歌单冲突的本地/远程/保留两者、换口令、Linux 系统媒体面板与封面。发布说明样例见 [v0.7.0](../release-notes-v0.7.0.md)。
 
-0.8.0 还需覆盖评论翻页与推荐操作、`u` 当前作者（单人直接进入／多人选择）、`O` 评论作者、主页返回与电台节目播放；同步覆盖默认关闭登录态、每设备启用、v3 无口令初始化与已有 v2 仓库兼容。GUI 完成后补做桌面共享数据、双端同步及各目标平台安装包联合验收。
+v0.8.0 的内容回归覆盖评论翻页与推荐操作、`u` 当前作者（单人直接进入／多人选择）、`O` 评论作者、主页返回与电台节目播放。同步覆盖默认关闭登录态、每设备启用、v3 无口令初始化与已有 v2 仓库兼容。
+
+本机控制使用临时数据目录和本地测试曲目验收。核对 Unix socket 上的快照与命令、事件补读和实例重启恢复、WebSocket 的只读与控制令牌、MCP 工具、曲目元数据补齐以及网易云音轨 ID 匹配。 [CLI 接入](../reference/cli.md#结构化控制)
 
 GitHub Actions 的 `Release` 工作流会用 GoReleaser 构建：
 

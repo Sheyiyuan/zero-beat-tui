@@ -58,8 +58,10 @@ func run(args []string) error {
 	}
 
 	switch cmd := fs.Arg(0); cmd {
-	case "", "tui":
-		return runTUI()
+	case "":
+		return runTUI(nil)
+	case "tui":
+		return runTUI(fs.Args()[1:])
 	case "play":
 		if fs.NArg() < 2 {
 			return errors.New("用法: zero play <音源链接或 ID>")
@@ -96,6 +98,12 @@ func run(args []string) error {
 		return runSync(fs.Args()[1:])
 	case "frame":
 		return runFrame(fs.Args()[1:])
+	case "events":
+		return runEvents(fs.Args()[1:])
+	case "rpc":
+		return runRPC(fs.Args()[1:])
+	case "mcp":
+		return runMCP(fs.Args()[1:])
 	default:
 		if strings.HasPrefix(cmd, "+") {
 			return runControl(fs.Args())
@@ -110,6 +118,7 @@ func usage(fs *flag.FlagSet) {
 
 用法:
   zero                  启动终端界面
+  zero tui [--ws] [--ws-origin <地址>]  启动终端界面，WebSocket 默认关闭
   zero play <链接或 ID>  直接播放（headless，便于验证音频链路）
   zero login [音源]     在终端里扫码登录并保存 cookie（默认第一个音源）
   zero demo [view]      打印一帧示例界面（library/search/queue/lyrics/lyricbind/comments/related/profile/radio/help/login/clip/picker/menu/about/downloads/selection/sync/conflicts）
@@ -125,6 +134,9 @@ func usage(fs *flag.FlagSet) {
   zero keymap --init    生成默认快捷键配置
   zero sync <子命令>    歌单/键位/加密登录态的 git 同步（zero sync 查看用法）
   zero frame [选项]     读取运行中实例的当前帧（--ansi / --json / --delay / --stable）
+  zero events [选项]    读取播放事件（--after <游标> / --follow / --json）
+  zero rpc <方法> [JSON] 调用运行中 TUI 的结构化接口
+  zero mcp              通过标准输入输出提供运行中 TUI 的 MCP 工具
   zero +<按键>          向运行中实例注入按键，例如 zero +space、zero +ctrl+a
   zero +type <文本>     向当前输入态灌入文本
   zero --version        打印版本
@@ -183,7 +195,19 @@ func newSources(st *store.Store) *source.Registry {
 	return source.NewRegistry(list...)
 }
 
-func runTUI() error {
+func runTUI(args []string) error {
+	flags := flag.NewFlagSet("zero tui", flag.ContinueOnError)
+	ws := flags.Bool("ws", false, "开启本机 WebSocket")
+	origin := flags.String("ws-origin", "", "允许的浏览器 Origin")
+	if err := flags.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	if flags.NArg() != 0 {
+		return fmt.Errorf("多余参数 %q", flags.Arg(0))
+	}
 	dir, err := config.DataDir()
 	if err != nil {
 		return err
@@ -211,11 +235,22 @@ func runTUI() error {
 		manager = syncpkg.NewManager(syncpkg.NewClient(opts), syncpkg.ManagerOptions{})
 	}
 	model := tui.New(newSources(st), st, engine, manager)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	model.UseContext(ctx)
 	p := tea.NewProgram(model)
+	rpc := control.NewRPC(p.Send, model.PlaybackEvents())
 	// 控制通道是开发期辅助能力，起不来不影响播放。
-	if srv, err := control.Listen(dir, p.Send); err == nil {
+	if srv, err := control.ListenRPC(dir, rpc); err == nil {
 		defer srv.Close()
 		go srv.Serve()
+	}
+	if *ws {
+		server, err := control.ListenWebSocket(dir, *origin, rpc)
+		if err != nil {
+			return fmt.Errorf("启动本机 WebSocket: %w", err)
+		}
+		defer server.Close()
 	}
 	_, err = p.Run()
 	return err
@@ -268,6 +303,7 @@ func runCleanPlaylists() error {
 	if err := st.DeleteRemotePlaylists(); err != nil {
 		return err
 	}
+	notifyTUILibrary("")
 	fmt.Println("已清空已导入的远端歌单；本地歌单保留。回到曲库按 f 重新导入。")
 	return nil
 }

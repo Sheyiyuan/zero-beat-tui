@@ -160,6 +160,11 @@ func (m *Model) handleControlRequest(req control.Request) (tea.Model, tea.Cmd) {
 
 	switch req.Kind {
 	case control.KindFrame:
+	case control.KindLibraryChanged:
+		if req.PlaylistID != "" {
+			m.recordExternalPlaylistTracks(req.PlaylistID)
+		}
+		cmd = m.loadLocalPlaylistsCmd()
 	case control.KindKey:
 		key, err := keymap.ParseKey(req.Key)
 		if err != nil {
@@ -195,7 +200,7 @@ func (m *Model) handleControlRequest(req control.Request) (tea.Model, tea.Cmd) {
 		reply.Err = fmt.Sprintf("未知控制请求 %q", req.Kind)
 	}
 
-	if reply.Err == "" {
+	if reply.Err == "" && req.Kind != control.KindLibraryChanged {
 		reply.Frame = m.View().Content
 		if data, err := json.Marshal(m.controlSnapshot()); err == nil {
 			reply.State = data

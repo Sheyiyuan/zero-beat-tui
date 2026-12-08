@@ -1,15 +1,11 @@
-# v0.8.0（未发布）：评论、推荐、主页与播客电台
+# v0.8.0 更新说明
 
-- 状态：开发中，未发布；等待 GUI 完成并通过验收后统一发布。
-- 文档更新：2026-11-17，不是发布日期。
-- 上一正式版：v0.7.0。
-
-本页归档 0.8.0 已完成的 core / TUI 改动与验证结果，后续 GUI 内容继续补充。当前本地构建使用 `0.8.0` 版本标识，不代表已经发布；暂不创建发布标签、GitHub Release 或分发安装包。GUI 目前仍处于设计阶段，尚无可运行应用。
+Zero TUI v0.8.0 加入评论、相关推荐、主页、电台和本机控制接口，并更新跨设备同步。正式发布日期与安装包以 GitHub Releases 为准。Android GUI 测试包独立分发，桌面 GUI 继续暂缓。 [TUI 发布](https://github.com/Sheyiyuan/zero-beat/releases) [Android 测试包](https://github.com/Sheyiyuan/zero-beat-gui/releases)
 
 ## 评论区与相关推荐
 
 - B 站视频评论与相关推荐、网易云歌曲评论与相似歌曲，以及网易云播客节目评论。
-- 选中歌曲按 `i` 看评论、`I` 看推荐；歌词页使用当前播放曲目。面板内 `Tab` 切换评论／推荐，`esc` 关闭。
+- 选中歌曲按 `i` 看评论、`I` 看推荐，也可在 `N` 命令面板搜索这两个操作。歌词页使用当前播放曲目。同时支持评论与推荐的曲目可用 `Tab` 切换，`esc` 关闭。
 - 评论自动换行，方向键或滚轮滚动，`PgUp` / `PgDn` 滚动一屏，`[` / `]` 翻页，`r` 重试。
 - 推荐可 `enter` 播放、`E` 加入队列、`e` 下一首播放、`a` 加入歌单。
 - 请求异步执行；关闭时取消，切换曲目或重新打开后，旧结果不会覆盖当前内容。接口失败不影响播放。
@@ -19,7 +15,7 @@
 
 - 网易云歌手主页支持多歌手选择、作品分页；用户主页可浏览公开歌单和「TA 的播客节目」。
 - B 站接入 UP 主资料与投稿列表，支持从视频或空间链接进入。
-- `N` →「网易云播客 / 电台」浏览热门电台、节目列表和主播主页；已登录账号可通过「我的主页」进入自己的公开主页。
+- 点击页头的页面名或按 `N`，选择「网易云播客 / 电台」浏览热门电台、节目列表和主播主页。已登录账号可通过「我的主页」进入自己的公开主页。
 - `N` →「打开主页 / 电台链接」接受网易云歌手、用户、歌单、电台链接及 B 站空间链接，也支持 `netease:artist:6452`、`netease:user:32953014`、`netease:radio:792544462`、`bilibili:user:122541` 等明确类型的引用。
 - 节目可播放、加入队列或本地／混合歌单。节目身份保留为 `program:<节目ID>`，播放时解析对应音频，评论使用节目自己的资源；不会把节目混作普通歌曲写入网易云云端歌曲歌单。
 - 支持节目链接与 `program:节目ID` 作为曲目目标。主页浏览目前只读，不含关注、订阅或付费购买。
@@ -33,13 +29,25 @@
 | `N` →「选中歌曲的歌手 / 用户主页」 | 查看列表选中曲目的关联主页；歌曲菜单也提供「此曲的歌手 / 用户主页」 |
 | 主页内 `↑` / `↓`、`enter` | 选择、进入子页面或播放 |
 | 主页内 `[` / `]`、`backspace` / `b`、`esc` | 翻页、返回上层、关闭 |
-| 主页内 `E` / `e` / `a` / `i` | 对可播放条目入队、下一首播放、加入歌单、看评论 |
+| 主页内 `E` / `e` / `a` / `i` / `I` | 对可播放条目入队、下一首播放、加入歌单、看评论、看相关推荐 |
 
 `u` 在评论、推荐和主页浏览面板内也始终使用按键时的当前曲目。歌曲对应歌手、视频对应 UP 主、节目对应主播；所属电台不计为作者。无当前曲目或无可用作者时会提示。单作者直接进入后，返回不会经过多余的单项选择页。
 
 命令面板 `N` 可从常规页面的非输入状态打开。新增动作 `comments`、`related`、`profiles`、`comment_author` 均可配置，默认分别为 `i`、`I`、`u`、`O`。详见[按键速查](reference/keys.md)、[快捷键配置](reference/keymap.md)与[曲库指南](guide/library.md)。
 
 离线预览：`zero demo comments`、`zero demo related`、`zero demo profile`、`zero demo radio`。
+
+## 本机控制、事件与 AI 接入
+
+- `zero rpc` 通过 Unix socket 查询播放和曲库，或执行播放、队列和歌单操作。`zero events` 支持按游标补读，也可用 `--follow` 订阅切歌、暂停、结束、队列和歌单等变化。
+- `zero tui --ws` 可开启仅本机回环可访问的 WebSocket，提供只读与控制两类令牌。WebSocket 与 Unix socket 共用方法和事件游标。
+- `zero mcp` 通过 stdio 连接正在运行的 TUI。MCP 客户端可以读评论和推荐、浏览网易云电台，并使用返回的曲目引用播放或入队。 [CLI 与客户端配置](reference/cli.md#mcp-接入)
+- `zero-events` Skill 支持通过以上入口读取播放状态、排定下一首和在对话中做文字串场。 [Skill 源码](https://github.com/Sheyiyuan/zero-beat/tree/main/skills/zero-events)
+
+## 播放与曲目标识修复
+
+- 通过曲目引用点播、加入队列或插到下一首时，会在可用时补齐歌名、作者和时长。元数据响应需要与请求的曲目对应，查询超时仍可用原引用继续执行。
+- 网易云取流按请求的音轨 ID 匹配响应，避免使用其他曲目的地址。播客继续以节目 ID 保存和显示，取流时匹配对应的音轨 ID。
 
 ## 同步调整与修复
 
@@ -52,16 +60,17 @@
 
 详细设置、认证方式与升级边界见[跨设备同步](guide/sync.md)。歌单和注释快照继续沿用 v2 字段结构；新元数据版本 v3 用于表达可选的登录态加密，两者不要混淆。
 
-## 共享核心与 GUI 准备
+## 共享核心与发布顺序
 
 - 业务代码与终端界面拆分为独立 `zero-beat-core` / `zero-beat-tui` Go 模块，由集成仓库的子模块与 `go.work` 联调；core 不依赖 TUI、Bubble Tea、oto 或 DBus。
-- core 新增可选 `CommentReader`、`RelatedRecommender`、`Browser` 接口，供 TUI 与未来 GUI 共用；GUI 不需要复制平台接口或 TUI 页面逻辑。
-- GUI 的 Session、RPC、Flutter 界面与平台集成仍待实现。评论、推荐、主页、播客电台及默认关闭的登录态同步均纳入 GUI 接入范围；具体阶段见 [GUI 路线图](https://github.com/Sheyiyuan/zero-beat-gui/blob/main/docs/07-roadmap.md)。
-- 0.8.0 暂缓发布，待 GUI 完成和联合验收后再发布。组件标签与应用打包顺序见[模块迁移与发布说明](monorepo-and-sync.md)。
+- core 的可选 `CommentReader`、`RelatedRecommender`、`Browser` 接口供 TUI 与 GUI 复用。
+- TUI v0.8.0 固定依赖 Core v0.8.1。 [Core v0.8.1](https://github.com/Sheyiyuan/zero-beat-core/tree/v0.8.1) · [模块迁移与发布说明](monorepo-and-sync.md)
 
 ## 验证记录与当前限制
 
-以下是截至文档更新日的本地开发验证，不代替 GUI 完成后的联合发布验收：
+2026-12-08 的回归覆盖了 Core 与 TUI 的全量竞态测试，并通过真实 TUI 与 MCP 验证了原有空白记录修复、新推荐入队后的曲目信息，以及播放事件查询。网易云音轨 ID 校验覆盖普通歌曲和电台节目。
+
+以下是 2026-11-17 的本地内容接入验证记录。
 
 - `make check build` 通过；core / TUI 完整测试与 race 检查已通过，最终 `u` 交互调整后补跑了作者浏览、评论与推荐的 TUI race 回归。
 - Linux、macOS、Windows、Android 的 core 依赖边界与构建检查通过；这不代表 GUI 或上述平台的完整功能验收。
@@ -69,4 +78,4 @@
 - 禁用鼠标后，当前曲目与列表选中项不同时，`u` 仍正确进入当前作者；多作者选择、单作者直接进入及返回均已实测。窄终端 40×12 和请求关闭／重开已回归。
 - B 站主页在当前匿名环境触发 `-352` 风控：错误提示与重试入口已覆盖，正常内容映射由模拟接口测试验证，**尚不能记为真实主页内容验证成功**。平台登录、隐私、会员与版权限制仍然适用。
 
-详细过程保存在集成仓库的[评论与推荐验证记录](https://github.com/Sheyiyuan/zero-beat/blob/main/docs/validation-comments-related.md)和[主页与播客验证记录](https://github.com/Sheyiyuan/zero-beat/blob/main/docs/validation-profiles-radio.md)。GUI 完成后还需进行 TUI / GUI 数据共享、双端同步、播放与安装包的联合回归，再补齐正式发布日期和发布结果。
+详细过程保存在集成仓库的[评论与推荐验证记录](https://github.com/Sheyiyuan/zero-beat/blob/main/docs/validation-comments-related.md)和[主页与播客验证记录](https://github.com/Sheyiyuan/zero-beat/blob/main/docs/validation-profiles-radio.md)。发布前回归范围见[开发与发布](guide/development.md#发布)。

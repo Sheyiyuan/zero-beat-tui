@@ -191,6 +191,18 @@ type Model struct {
 	quality source.Quality
 	keys    *keymap.Keymap
 
+	playbackEvents       *control.EventLog
+	eventTrack           *controlSong
+	eventTrackPlaylistID string
+	eventPlaybackState   audio.State
+	playlistTracks       map[string]playlistTrackHash
+	playbackRequest      playbackRequest
+	resolveCancel        context.CancelFunc
+	pendingPlayerRPCPlay *playerRPCPlayLookup
+	queueEpoch           string
+	queueVersion         uint64
+	rpcTasks             map[string]*rpcLibraryTask
+
 	users map[source.ID]source.User
 	// nextSessionCheck 是下一次后台校验登录态的时间。
 	nextSessionCheck time.Time
@@ -409,6 +421,8 @@ func New(sources *source.Registry, st *store.Store, engine *audio.Engine, syncMg
 		syncMgr:     syncMgr,
 		syncChoices: map[string]syncpkg.Choice{},
 		syncRev:     app.LibraryRevision(),
+
+		playbackEvents: control.NewEventLog(),
 	}
 	if sources != nil {
 		for _, src := range sources.All() {
@@ -511,6 +525,8 @@ func (m *Model) startSysmedia() bool {
 
 // Update 处理消息。
 func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	previousSettings := m.playbackSettings()
+	defer func() { m.recordSettingsChanges(previousSettings) }()
 	if cmd, handled := m.handleBrowseMsg(msg); handled {
 		return m, cmd
 	}
@@ -561,6 +577,18 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case control.Request:
 		return m.handleControlRequest(msg)
 
+	case control.Invocation:
+		return m, m.dispatchRPC(msg)
+
+	case playerTrackRPCMsg:
+		return m, m.finishPlayerTrackRPC(msg)
+
+	case libraryRPCMsg:
+		return m, m.finishLibraryRPC(msg)
+
+	case rpcLibraryTaskMsg:
+		return m, m.finishLibraryTask(msg)
+
 	case tea.PasteMsg:
 		m.handlePaste(msg.Content)
 		return m, nil
@@ -576,7 +604,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case tickMsg:
 		var tick player.TickResult
+		wasPlaying := m.state == audio.StatePlaying
 		m.withController(func(c *player.Controller) { tick = c.Tick(time.Now()) })
+		if wasPlaying && m.state == audio.StatePaused {
+			m.recordPlaybackPause("sleep_timer")
+		}
 		if len(m.lyricLines) > 0 {
 			// 前奏/回退到第一句之前时 ActiveIndex 返回 -1，也要如实写回，
 			// 否则底部歌词条会停在上一次高亮的那句。
@@ -697,6 +729,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		oldPlaylistID := m.currentPlaylistID()
+		m.recordPlaylistListChanges(msg.items)
 		m.playlists = msg.items
 		if m.pendingPlaylistID != "" {
 			for i, p := range m.playlists {
@@ -744,6 +777,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		// r 刷新远端歌单、d 移除歌曲都会改变曲目数。侧栏计数必须跟着这次
 		// 加载结果走，否则会一直留着旧数字，直到下一次全量加载歌单。
+		m.recordPlaylistTracks(msg.playlistID, msg.items)
 		m.syncPlaylistCount(msg.playlistID, len(msg.items))
 		if msg.playlistID != m.currentPlaylistID() {
 			return m, check
@@ -822,6 +856,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.setError(fmt.Errorf("加入云端歌单失败（%s · %s）：%w", m.sourceName(source.ID(msg.target.Source)), msg.target.Title, msg.err))
 			return m, nil
 		}
+		if msg.count > 0 {
+			m.appendPlaylistEvent("cloud_tracks_added", store.Playlist{ID: msg.target.ID, Title: msg.target.Title, Count: msg.count})
+		}
 		suffix := ""
 		if msg.count > 1 {
 			suffix = fmt.Sprintf("（%d 首）", msg.count)
@@ -891,6 +928,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case streamMsg:
 		return m.handleStream(msg)
 
+	case playingTrackDetailsMsg:
+		if m.current != nil && m.current.ID == msg.songID {
+			m.fillPlayerTrackDetails(*m.current, msg.details)
+		}
+		return m, nil
+
 	case prefetchMsg:
 		if msg.err == nil && msg.songID != "" && msg.songID == m.nextQueueSongID() {
 			s := msg.stream
@@ -942,6 +985,11 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case queueRestoredMsg:
+		// The initial database read runs asynchronously. Live commands may have
+		// already installed a newer queue or started resolving a track.
+		if m.queueVersion != 0 || m.playRequest != 0 {
+			return m, nil
+		}
 		if len(msg.songs) > 0 {
 			idx := msg.index
 			if idx < 0 || idx >= len(msg.songs) {
@@ -954,7 +1002,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			if duration > 0 && position > duration {
 				position = duration
 			}
-			m.withController(func(c *player.Controller) {
+			m.withQueueChange("replace", func(c *player.Controller) {
 				c.RestoreSession(msg.songs, idx, &song, position)
 			})
 			m.queueCursor = m.queueIdx
@@ -1070,6 +1118,10 @@ func (m *Model) qrKey() string {
 }
 
 func (m *Model) handleEngineEvent(ev audio.Event) (tea.Model, tea.Cmd) {
+	if m.engine != nil && (ev.State == audio.StateEnded || ev.State == audio.StateFailed) && m.engine.State() != ev.State {
+		return m, waitEngineCmd(m.engine.Events())
+	}
+	current := m.current
 	var res player.EventResult
 	m.withController(func(c *player.Controller) { res = c.HandleEvent(ev) })
 	switch {
@@ -1083,14 +1135,22 @@ func (m *Model) handleEngineEvent(ev audio.Event) (tea.Model, tea.Cmd) {
 		if m.clip != nil {
 			return m, waitEngineCmd(m.engine.Events())
 		}
+		if m.recordPlaybackEnd() && m.mode == modeOrdered && len(m.queue) > 0 && m.queueIdx == len(m.queue)-1 {
+			m.appendTrackEvent("queue_ended", "")
+		}
 		return m, tea.Batch(m.advance(), waitEngineCmd(m.engine.Events()))
 	case res.Err != nil:
+		m.recordPlaybackFailure(current, "stream_failed", res.Err)
 		m.setError(res.Err)
 	}
 	return m, waitEngineCmd(m.engine.Events())
 }
 
 func (m *Model) handleStream(msg streamMsg) (tea.Model, tea.Cmd) {
+	if !m.awaitingStream || msg.request != m.playRequest {
+		return m, nil
+	}
+	m.releasePlaybackResolver()
 	song := store.NormalizeSong(msg.song)
 	m.syncSongComp(song.ID)
 	duration := msg.stream.Duration
@@ -1111,6 +1171,11 @@ func (m *Model) handleStream(msg streamMsg) (tea.Model, tea.Cmd) {
 		m.setNotice("解析播放地址失败，正在重试…", true)
 		return m, m.playSongCmdAt(res.Song, res.StartAt, res.RetryCount)
 	case res.Err != nil:
+		code := "start_failed"
+		if msg.err != nil {
+			code = "resolve_failed"
+		}
+		m.recordPlaybackFailure(&song, code, res.Err)
 		m.setNotice("解析播放地址失败："+res.Err.Error(), true)
 		return m, nil
 	}
@@ -1143,11 +1208,14 @@ func (m *Model) startStream(song store.Song, stream source.Stream, startAt time.
 	clip, preview := m.playbackClip(song, duration)
 	startAt = clampClipStart(startAt, clip, duration)
 
+	m.cancelPlaybackRequest("superseded")
+	m.beginPlaybackRequest(song, m.playRequest+1, 0, false)
 	var res player.PlayResult
 	m.withController(func(c *player.Controller) {
 		res = c.PlayResolved(m.ctx, song, stream, startAt, clip, preview)
 	})
 	if res.Err != nil {
+		m.recordPlaybackFailure(&song, "start_failed", res.Err)
 		m.setError(res.Err)
 		return nil
 	}
@@ -1155,6 +1223,7 @@ func (m *Model) startStream(song store.Song, stream source.Stream, startAt time.
 }
 
 func (m *Model) finishStart(song store.Song, stream source.Stream, clip store.Clip) tea.Cmd {
+	m.recordPlaybackStart(song)
 	// 自动切歌（队列推进、预解析）也要收起上一首的歌词来源浮层。
 	if m.lyricBind != nil && m.lyricBind.song.ID != song.ID {
 		m.lyricBind = nil
@@ -1176,7 +1245,7 @@ func (m *Model) finishStart(song store.Song, stream source.Stream, clip store.Cl
 		quality = "未知音质"
 	}
 	m.setNotice("正在播放 · "+quality, false)
-	return tea.Batch(m.lyricsCmd(song), m.prefetchNextCmd())
+	return tea.Batch(m.lyricsCmd(song), m.prefetchNextCmd(), m.playingTrackDetailsCmd(song))
 }
 
 func (m *Model) handleKey(key tea.Key) (tea.Model, tea.Cmd) {
@@ -2231,7 +2300,7 @@ func (m *Model) playPlaylistAt(idx int, randomFirst bool) tea.Cmd {
 	}
 	m.setPlayingPlaylist(m.currentPlaylistID())
 	if randomFirst && m.mode == modeShuffle {
-		m.withController(func(c *player.Controller) { c.LoadQueueRandom(queue) })
+		m.withQueueChange("replace", func(c *player.Controller) { c.LoadQueueRandom(queue) })
 		m.queueCursor = m.queueIdx
 	} else {
 		m.loadQueue(queue, idx)
@@ -2260,7 +2329,7 @@ func (m *Model) playSearchResult(idx int) tea.Cmd {
 		return nil
 	}
 	song := m.ensureStored(m.searchResultSong(idx))
-	m.withController(func(c *player.Controller) {
+	m.withQueueChange("enqueue", func(c *player.Controller) {
 		// Enqueue 返回追加位置；不要读 m.queue（闭包执行时它还是旧长度）。
 		c.SetIndex(c.Enqueue(song))
 	})
@@ -2271,6 +2340,10 @@ func (m *Model) playSearchResult(idx int) tea.Cmd {
 }
 
 func (m *Model) playSong(song store.Song) tea.Cmd {
+	return m.playSongAt(song, 0)
+}
+
+func (m *Model) playSongAt(song store.Song, startAt time.Duration) tea.Cmd {
 	song = store.NormalizeSong(song)
 	// 绑定浮层只服务打开时那首歌；切歌后关掉，避免误绑。
 	if m.lyricBind != nil && m.lyricBind.song.ID != song.ID {
@@ -2290,7 +2363,7 @@ func (m *Model) playSong(song store.Song) tea.Cmd {
 	m.lyricDegraded = false
 	m.lyricWarning = ""
 	m.followLyricLine()
-	cmd := m.playSongCmdAt(song, 0, 0)
+	cmd := m.playSongCmdAt(song, startAt, 0)
 	m.persistQueue()
 	return cmd
 }
@@ -2300,14 +2373,21 @@ func (m *Model) setMode(next playMode) {
 	if next == m.mode {
 		return
 	}
+	previous := m.mode
 	if next == modeShuffle {
 		m.modeBeforeShuffle = m.mode
 	}
 	var shuffled, restored bool
-	m.withController(func(c *player.Controller) {
+	m.withQueueChange("reorder", func(c *player.Controller) {
 		shuffled, restored = c.SetMode(next)
 	})
 	m.service().SaveMode(int(m.mode))
+	if previous != m.mode {
+		m.PlaybackEvents().Append("play_mode_changed", struct {
+			PreviousMode string `json:"previous_mode"`
+			Mode         string `json:"mode"`
+		}{PreviousMode: eventPlayMode(previous), Mode: eventPlayMode(m.mode)})
+	}
 	label := m.mode.String()
 	if shuffled {
 		label += "（队列已洗牌）"
@@ -2333,7 +2413,7 @@ func (m *Model) startShuffleQueue() {
 
 // loadQueue 用新歌单/新搜索结果替换队列；随机模式下保存原始顺序并洗牌。
 func (m *Model) loadQueue(queue []store.Song, idx int) {
-	m.withController(func(c *player.Controller) {
+	m.withQueueChange("replace", func(c *player.Controller) {
 		c.LoadQueue(queue, idx)
 	})
 	m.queueCursor = m.queueIdx
@@ -2375,6 +2455,7 @@ func (m *Model) rewind() tea.Cmd {
 
 // togglePlayback 统一处理「起播 / 暂停 / 继续」。恢复出来的会话在第一次 space 时才起播。
 func (m *Model) togglePlayback() tea.Cmd {
+	wasPaused := m.state == audio.StatePaused
 	var res player.ToggleResult
 	m.withController(func(c *player.Controller) { res = c.Toggle() })
 	switch res.Action {
@@ -2383,13 +2464,21 @@ func (m *Model) togglePlayback() tea.Cmd {
 	case player.ToggleBusy:
 		m.setNotice("正在缓冲，请稍候…", false)
 		return nil
-	case player.TogglePaused, player.ToggleResumed:
+	case player.TogglePaused:
+		m.recordPlaybackPause("user")
+		return nil
+	case player.ToggleResumed:
+		m.recordPlaybackResume()
 		return nil
 	case player.ToggleNeedPlay:
 		if res.Song.ID == "" {
 			return nil
 		}
-		return m.playSongCmdAt(res.Song, res.StartAt, 0)
+		cmd := m.playSongCmdAt(res.Song, res.StartAt, 0)
+		if wasPaused {
+			m.playbackRequest.reason = "resumed"
+		}
+		return cmd
 	}
 	return nil
 }
@@ -2412,8 +2501,7 @@ func (m *Model) applySysCommand(cmd sysmedia.Command) tea.Cmd {
 	case sysmedia.CommandPrevious:
 		return m.rewind()
 	case sysmedia.CommandStop:
-		m.withController(func(c *player.Controller) { c.Stop() })
-		m.persistQueue()
+		m.stopPlayback("user")
 	case sysmedia.CommandSeekTo:
 		if m.current != nil && (cmd.TrackID == "" || cmd.TrackID == m.current.ID) {
 			return m.seekTo(cmd.Position)
@@ -2423,9 +2511,7 @@ func (m *Model) applySysCommand(cmd sysmedia.Command) tea.Cmd {
 			return m.seekBy(cmd.Offset)
 		}
 	case sysmedia.CommandSetVolume:
-		v := clamp01(cmd.Volume)
-		m.withController(func(c *player.Controller) { c.SetVolume(v) })
-		m.service().SaveVolume(m.volume)
+		m.setPlaybackVolume(cmd.Volume)
 	case sysmedia.CommandSetShuffle:
 		if cmd.Shuffle {
 			m.setMode(modeShuffle)
@@ -2520,11 +2606,15 @@ func (m *Model) syncArtwork() tea.Cmd {
 
 // seekTo 跳到绝对位置；沿用 seekBy 的片段限制与过期续签逻辑。
 func (m *Model) seekTo(target time.Duration) tea.Cmd {
-	return m.seekBy(target - m.position)
+	return m.seekPosition(target, true)
 }
 
 // seekBy 跳转；地址临近过期时顺手续签，避免 seek 触发 403。
 func (m *Model) seekBy(delta time.Duration) tea.Cmd {
+	return m.seekPosition(delta, false)
+}
+
+func (m *Model) seekPosition(position time.Duration, absolute bool) tea.Cmd {
 	if m.current == nil {
 		return nil
 	}
@@ -2534,12 +2624,23 @@ func (m *Model) seekBy(delta time.Duration) tea.Cmd {
 	}
 	// 片段编辑时的整首预览属于编辑器交互，先交给 clip 逻辑处理。
 	if m.clip != nil {
-		if handled, cmd := m.previewForSeek(m.clipPosition() + delta); handled {
+		target := position
+		if !absolute {
+			target += m.clipPosition()
+		}
+		if handled, cmd := m.previewForSeek(target); handled {
 			return cmd
 		}
 	}
+	wasPaused := m.state == audio.StatePaused
+	var previous time.Duration
 	var res player.SeekResult
 	m.withController(func(c *player.Controller) {
+		previous = c.LivePosition()
+		delta := position
+		if absolute {
+			delta -= previous
+		}
 		res = c.Seek(m.ctx, delta, m.clipCache, m.clip != nil)
 	})
 	switch res.Action {
@@ -2547,9 +2648,22 @@ func (m *Model) seekBy(delta time.Duration) tea.Cmd {
 		m.setNotice("正在缓冲，暂时不能跳转", false)
 		return nil
 	case player.ToggleNeedPlay:
+		if wasPaused {
+			// Keep an expired paused stream silent. Explicit resume resolves it
+			// again from the updated queue position.
+			if m.engine != nil {
+				m.engine.Stop()
+			}
+			m.state, m.resumeAt = audio.StatePaused, res.StartAt
+			m.persistQueue()
+			break
+		}
 		m.setNotice("播放地址即将过期或跳转失败，正在重新解析…", true)
-		return m.playSongCmdAt(res.Song, res.StartAt, 0)
+		cmd := m.playSongCmdAt(res.Song, res.StartAt, 0)
+		m.playbackRequest.seekFrom = &previous
+		return cmd
 	}
+	m.recordPlaybackSeek(previous, 0)
 	if res.Clamped {
 		m.setNotice("已限制在当前片段内", false)
 	}
@@ -2557,9 +2671,7 @@ func (m *Model) seekBy(delta time.Duration) tea.Cmd {
 }
 
 func (m *Model) changeVolume(delta float64) {
-	v := clamp01(m.volume + delta)
-	m.withController(func(c *player.Controller) { c.SetVolume(v) })
-	m.service().SaveVolume(m.volume)
+	m.setPlaybackVolume(m.volume + delta)
 	m.setNotice(fmt.Sprintf("音量 %d%%", int(m.volume*100)), false)
 }
 
@@ -2708,7 +2820,7 @@ func (m *Model) enqueueSearchResult(idx int) tea.Cmd {
 
 func (m *Model) enqueueSong(song store.Song) tea.Cmd {
 	song = m.ensureStored(song)
-	m.withController(func(c *player.Controller) {
+	m.withQueueChange("enqueue", func(c *player.Controller) {
 		_ = c.Enqueue(song)
 	})
 	m.queueCursor = len(m.queue) - 1
@@ -2724,7 +2836,7 @@ func (m *Model) insertNext(song store.Song) tea.Cmd {
 		m.setNotice("这首歌正在播放", false)
 		return nil
 	}
-	m.withController(func(c *player.Controller) {
+	m.withQueueChange("insert_next", func(c *player.Controller) {
 		m.queueCursor = c.InsertNext(song)
 	})
 	m.persistQueue()
@@ -2734,7 +2846,7 @@ func (m *Model) insertNext(song store.Song) tea.Cmd {
 
 func (m *Model) moveQueueItem(delta int) tea.Cmd {
 	oldCursor := m.queueCursor
-	m.withController(func(c *player.Controller) {
+	m.withQueueChange("reorder", func(c *player.Controller) {
 		m.queueCursor = c.MoveItem(oldCursor, delta)
 	})
 	if m.queueCursor == oldCursor {
@@ -2755,7 +2867,7 @@ func (m *Model) playQueueItemNext() tea.Cmd {
 		return nil
 	}
 	item := m.queue[cursor]
-	m.withController(func(c *player.Controller) {
+	m.withQueueChange("reorder", func(c *player.Controller) {
 		m.queueCursor = c.MoveToNext(cursor)
 	})
 	m.persistQueue()
@@ -2819,7 +2931,7 @@ func (m *Model) removeSelected() tea.Cmd {
 func (m *Model) removeQueueItem() tea.Cmd {
 	oldLen := len(m.queue)
 	var res player.RemoveResult
-	m.withController(func(c *player.Controller) {
+	m.withQueueChange("remove", func(c *player.Controller) {
 		res, m.queueCursor = c.RemoveItem(m.queueCursor)
 	})
 	if len(m.queue) == oldLen {
@@ -2828,7 +2940,7 @@ func (m *Model) removeQueueItem() tea.Cmd {
 
 	if res.RemovingCurrent {
 		if res.Empty {
-			m.withController(func(c *player.Controller) { c.Stop() })
+			m.stopPlayback("queue_empty")
 			m.lyricBase = nil
 			m.lyricLines = nil
 			m.lyricIdx = -1
@@ -2837,7 +2949,6 @@ func (m *Model) removeQueueItem() tea.Cmd {
 			m.followLyricLine()
 			m.queueCursor = 0
 			m.setPlayingPlaylist("")
-			m.persistQueue()
 			m.setNotice("已移除当前曲目，队列已空", false)
 			return nil
 		}
@@ -2853,7 +2964,7 @@ func (m *Model) removeQueueItem() tea.Cmd {
 
 // clearQueue 清空待播队列，但保留正在播放/暂停的当前曲目，避免「清空即静音」的意外。
 func (m *Model) clearQueue() {
-	m.withController(func(c *player.Controller) { c.Clear() })
+	m.withQueueChange("clear", func(c *player.Controller) { c.Clear() })
 	m.queueCursor = 0
 	m.persistQueue()
 	if m.current != nil {
@@ -3346,6 +3457,14 @@ func (m *Model) playerState() player.State {
 
 // applyPlayerState 把播放器快照拉回视图镜像。
 func (m *Model) applyPlayerState(s player.State) {
+	if s.PlaybackState == audio.StateIdle || s.PlaybackState == audio.StateFailed {
+		m.eventTrack = nil
+		m.eventTrackPlaylistID = ""
+		m.eventPlaybackState = s.PlaybackState
+	}
+	if m.queueIdx != s.Index {
+		m.queueVersion++
+	}
 	m.queue = s.Queue
 	m.queueIdx = s.Index
 	m.current = s.Current
@@ -3504,8 +3623,13 @@ func (m *Model) setPlayingPlaylist(id string) {
 	if m.playingPlaylistID == id {
 		return
 	}
+	previous := m.playingPlaylistID
 	m.playingPlaylistID = id
 	m.service().SavePlayingPlaylist(id)
+	m.PlaybackEvents().Append("active_playlist_changed", struct {
+		PreviousPlaylistID string `json:"previous_playlist_id"`
+		PlaylistID         string `json:"playlist_id"`
+	}{PreviousPlaylistID: previous, PlaylistID: id})
 }
 
 // logout 退出指定音源：清除 cookie 与账号，并冻结它的远端歌单镜像。
@@ -3609,6 +3733,7 @@ func (m *Model) loginAppName(id source.ID) string {
 }
 
 func (m *Model) shutdown() {
+	m.cancelPlaybackRequest("shutdown")
 	m.closeBrowse()
 	m.closeContent()
 	m.cancelDownloads()

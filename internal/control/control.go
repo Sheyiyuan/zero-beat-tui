@@ -1,4 +1,4 @@
-// Package control 提供运行中 TUI 的本地控制通道：读取当前帧与状态、注入按键。
+// Package control 提供运行中 TUI 的本地控制通道，供读帧、读事件和注入按键使用。
 //
 // 通道只在数据目录里开一个 Unix socket；实例锁保证同一数据目录只有一个 TUI，
 // 所以控制端不需要在多个候选实例里做选择。
@@ -27,15 +27,20 @@ const (
 	KindKey Kind = "key"
 	// KindType 把一段文本逐字符送进当前输入态。
 	KindType Kind = "type"
+	// KindEvents 读取或持续订阅播放事件。
+	KindEvents Kind = "events"
+	// KindLibraryChanged 通知 TUI 刷新另一个本机进程提交的歌单变更。
+	KindLibraryChanged Kind = "library_changed"
 )
 
 // Request 由控制端投递给 TUI 事件循环；Reply 必须带缓冲，避免服务端阻塞。
 type Request struct {
-	Kind  Kind
-	Key   string
-	Text  string
-	Force bool
-	Reply chan Reply
+	Kind       Kind
+	Key        string
+	Text       string
+	Force      bool
+	PlaylistID string
+	Reply      chan Reply
 }
 
 // Reply 是 TUI 对控制请求的回应。
@@ -51,22 +56,26 @@ type Response struct {
 	Error string          `json:"error,omitempty"`
 	Frame string          `json:"frame,omitempty"`
 	State json.RawMessage `json:"state,omitempty"`
+	Batch *EventBatch     `json:"batch,omitempty"`
 }
 
 type wireRequest struct {
-	Kind  string `json:"kind"`
-	Key   string `json:"key,omitempty"`
-	Text  string `json:"text,omitempty"`
-	Force bool   `json:"force,omitempty"`
+	Kind       string `json:"kind"`
+	Key        string `json:"key,omitempty"`
+	Text       string `json:"text,omitempty"`
+	Force      bool   `json:"force,omitempty"`
+	PlaylistID string `json:"playlist_id,omitempty"`
+	After      string `json:"after,omitempty"`
+	Follow     bool   `json:"follow,omitempty"`
 }
 
 func (r Request) wire() wireRequest {
-	return wireRequest{Kind: string(r.Kind), Key: r.Key, Text: r.Text, Force: r.Force}
+	return wireRequest{Kind: string(r.Kind), Key: r.Key, Text: r.Text, Force: r.Force, PlaylistID: r.PlaylistID}
 }
 
 func validKind(k Kind) bool {
 	switch k {
-	case KindFrame, KindKey, KindType:
+	case KindFrame, KindKey, KindType, KindLibraryChanged:
 		return true
 	}
 	return false

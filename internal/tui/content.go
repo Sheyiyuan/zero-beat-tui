@@ -60,8 +60,15 @@ func (m *Model) supportsContent(song store.Song, kind contentKind) bool {
 		_, ok := src.(source.CommentReader)
 		return ok && src.Caps().Has(source.CapComments)
 	}
+	if isNetEaseProgram(song) {
+		return false
+	}
 	_, ok := src.(source.RelatedRecommender)
 	return ok && src.Caps().Has(source.CapRelated)
+}
+
+func isNetEaseProgram(song store.Song) bool {
+	return song.Source == string(source.NetEase) && strings.HasPrefix(song.ExternalID(), "program:")
 }
 
 func (m *Model) closeContent() {
@@ -71,11 +78,15 @@ func (m *Model) closeContent() {
 	m.content = nil
 }
 
-func (m *Model) openSelectedContent(kind contentKind) tea.Cmd {
-	song, ok := m.selectedDownloadSong()
+func (m *Model) selectedContentSong() (store.Song, bool) {
 	if m.view == viewLyrics && m.current != nil {
-		song, ok = *m.current, true
+		return *m.current, true
 	}
+	return m.selectedDownloadSong()
+}
+
+func (m *Model) openSelectedContent(kind contentKind) tea.Cmd {
+	song, ok := m.selectedContentSong()
 	if !ok {
 		m.setNotice("当前页面没有选中的歌曲", true)
 		return nil
@@ -105,6 +116,9 @@ func (m *Model) requestContent(page int) tea.Cmd {
 	if !m.supportsContent(c.song, c.kind) {
 		c.busy = false
 		c.err = "当前音源不支持" + c.title()
+		if c.kind == contentRelated && isNetEaseProgram(c.song) {
+			c.err = "播客暂无相似歌曲，可浏览所属电台"
+		}
 		return nil
 	}
 	c.busy = true
@@ -240,7 +254,7 @@ func (m *Model) handleContentKey(key tea.Key) (tea.Model, tea.Cmd) {
 	switch {
 	case key.Code == tea.KeyEnter || m.match(keymap.PlaySelected, key):
 		song = m.ensureStored(song)
-		m.withController(func(p *player.Controller) { p.SetIndex(p.Enqueue(song)) })
+		m.withQueueChange("enqueue", func(p *player.Controller) { p.SetIndex(p.Enqueue(song)) })
 		m.queueCursor = m.queueIdx
 		m.setPlayingPlaylist("")
 		m.persistQueue()
@@ -342,9 +356,14 @@ func (m *Model) contentLines() []string {
 	width, bodyH := m.contentWidth(), m.contentBodyHeight()
 	inner, textW := width-2, max(1, width-3)
 	out := []string{boxTop(truncate(c.title()+" · "+contentOneLine(c.song.Title), max(1, width-4)), width)}
-	subtitle := "↑/↓ 滚动 · [ / ] 翻页 · Tab 相关推荐"
+	subtitle := "↑/↓ 滚动 · [ / ] 翻页"
 	if c.kind == contentRelated {
-		subtitle = "↑/↓ 选择 · " + m.firstKey(keymap.Profiles) + " 当前播放作者 · Tab 评论区"
+		subtitle = "↑/↓ 选择 · " + m.firstKey(keymap.Profiles) + " 当前播放作者"
+		if m.supportsContent(c.song, contentComments) {
+			subtitle += " · Tab 评论区"
+		}
+	} else if m.supportsContent(c.song, contentRelated) {
+		subtitle += " · Tab 相关推荐"
 	}
 	out = append(out, boxLine(truncate(st.muted.Render(subtitle), textW), inner))
 	var rows []string
