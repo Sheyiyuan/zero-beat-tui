@@ -10,7 +10,7 @@ import (
 	"syscall"
 
 	"github.com/sheyiyuan/zero-beat-core/config"
-	"github.com/sheyiyuan/zero-beat-tui/internal/control"
+	"github.com/sheyiyuan/zero-beat-core/control"
 )
 
 func runRPC(args []string) error {
@@ -41,11 +41,14 @@ func runRPC(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	encoder := json.NewEncoder(os.Stdout)
-	err = control.CallRPC(ctx, dir, args[0], params, func(message json.RawMessage) error {
+	err = callCoreRPC(ctx, dir, args[0], params, func(message json.RawMessage) error {
 		return encoder.Encode(message)
-	})
+	}, control.EnsureOptions{})
 	if ctx.Err() != nil {
 		return nil
+	}
+	if errors.Is(err, control.ErrNotRunning) && args[0] == control.MethodCoreShutdown {
+		return errors.New("Zero Core Daemon 当前未运行")
 	}
 	return err
 }

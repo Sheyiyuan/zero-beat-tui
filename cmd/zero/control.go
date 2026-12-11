@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -12,7 +13,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/sheyiyuan/zero-beat-core/config"
-	"github.com/sheyiyuan/zero-beat-tui/internal/control"
+	"github.com/sheyiyuan/zero-beat-core/control"
 )
 
 const controlUsage = `用法:
@@ -166,4 +167,30 @@ func callControl(dir string, req control.Request) (control.Reply, error) {
 		return reply, errors.New(reply.Err)
 	}
 	return reply, nil
+}
+
+// callCoreRPC 调用本机 Core Daemon 的 JSON-RPC 方法。
+// 除 core.shutdown 外，遇到未运行时按需通过 EnsureDaemon 自动拉起 zero daemon 后重试。
+func callCoreRPC(ctx context.Context, dir, method string, params json.RawMessage, receive func(json.RawMessage) error, ensureOpts control.EnsureOptions) error {
+	err := control.CallRPC(ctx, dir, method, params, receive)
+	if !errors.Is(err, control.ErrNotRunning) || method == control.MethodCoreShutdown {
+		return err
+	}
+	if ensureErr := control.EnsureDaemon(ctx, dir, ensureOpts); ensureErr != nil {
+		return ensureErr
+	}
+	return control.CallRPC(ctx, dir, method, params, receive)
+}
+
+// readCoreEvents 读取或订阅本机 Core Daemon 的事件流。
+// 遇到未运行时按需通过 EnsureDaemon 自动拉起 zero daemon 后重试。
+func readCoreEvents(ctx context.Context, dir, after string, follow bool, receive func(control.EventBatch) error, ensureOpts control.EnsureOptions) error {
+	err := control.ReadEvents(ctx, dir, after, follow, receive)
+	if !errors.Is(err, control.ErrNotRunning) {
+		return err
+	}
+	if ensureErr := control.EnsureDaemon(ctx, dir, ensureOpts); ensureErr != nil {
+		return ensureErr
+	}
+	return control.ReadEvents(ctx, dir, after, follow, receive)
 }

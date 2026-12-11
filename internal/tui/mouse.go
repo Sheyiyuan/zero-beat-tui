@@ -11,6 +11,9 @@ const doubleClickWindow = 450 * time.Millisecond
 // handleMouseClick 把鼠标点击映射到已有的快捷键动作。
 // 菜单与浮层优先，避免点击穿透到后台界面。
 func (m *Model) handleMouseClick(mouse tea.Mouse) (tea.Model, tea.Cmd) {
+	if m.daemonDisconnected {
+		return m, nil
+	}
 	if m.menu != nil {
 		return m.handleMenuClick(mouse)
 	}
@@ -95,11 +98,9 @@ func (m *Model) handleMouseClick(mouse tea.Mouse) (tea.Model, tea.Cmd) {
 	case hitPlayPause:
 		return m, m.togglePlayback()
 	case hitMode:
-		m.setMode((m.mode + 1) % modeCount)
-		return m, nil
+		return m, m.setMode((m.mode + 1) % modeCount)
 	case hitQuality:
-		m.cycleQuality()
-		return m, nil
+		return m, m.cycleQuality()
 	case hitLyricStrip:
 		m.view = viewLyrics
 		return m, m.onViewChanged()
@@ -205,6 +206,9 @@ func (m *Model) handleRightClick(mouse tea.Mouse, zone hitZone, hit bool) (tea.M
 // handleMouseWheel 把滚轮换算成滚动方向后交给各视图；帮助滚动与键盘共用同一入口。
 // 底部播放状态行保留滚轮调音量。
 func (m *Model) handleMouseWheel(mouse tea.Mouse) (tea.Model, tea.Cmd) {
+	if m.daemonDisconnected {
+		return m, nil
+	}
 	if m.menu != nil {
 		return m.handleMenuClick(mouse)
 	}
@@ -239,8 +243,7 @@ func (m *Model) handleMouseWheel(mouse tea.Mouse) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	if m.frameFits() && mouse.Y == m.height-3 {
-		m.changeVolume(float64(-dir) * 0.02)
-		return m, nil
+		return m, m.changeVolume(float64(-dir) * 0.02)
 	}
 	if mouse.Y < 2 || mouse.Y >= 2+m.bodyHeight() {
 		return m, nil
@@ -275,7 +278,8 @@ func (m *Model) handleMouseWheel(mouse tea.Mouse) (tea.Model, tea.Cmd) {
 
 // hardModal 表示有对话框或文本输入占据交互；这类状态下除菜单外一律不响应鼠标。
 func (m *Model) hardModal() bool {
-	return m.palette != nil ||
+	return m.daemonDisconnected ||
+		m.palette != nil ||
 		m.prompt != promptNone ||
 		m.lyricBind != nil ||
 		m.clip != nil ||

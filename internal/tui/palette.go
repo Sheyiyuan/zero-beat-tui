@@ -258,6 +258,14 @@ func (m *Model) runPaletteAction(action paletteAction) tea.Cmd {
 		}
 		return m.openAddSongPicker(*m.current)
 	case palLocalFirst:
+		if m.isDaemonClient() {
+			next := !m.localFirst
+			state := "关闭"
+			if next {
+				state = "开启"
+			}
+			return m.daemonSetSetting("local_first", next, "本地优先已"+state+"（下一首生效）")
+		}
 		m.localFirst = !m.localFirst
 		m.service().SaveLocalFirst(m.localFirst)
 		state := "关闭"

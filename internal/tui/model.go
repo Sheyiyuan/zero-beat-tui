@@ -187,9 +187,22 @@ type Model struct {
 	sources *source.Registry
 	store   *store.Store
 	engine  *audio.Engine
+	daemon  *DaemonClient
 	pc      *player.Controller
 	quality source.Quality
 	keys    *keymap.Keymap
+
+	daemonPosBase  time.Duration
+	daemonPosAt    time.Time
+	daemonQueueRev string
+
+	disconnectPolicy         CoreDisconnectPolicy
+	daemonDisconnected       bool
+	daemonDisconnectGraceful bool
+	daemonDisconnectReason   string
+	daemonDisconnectCursor   int
+	daemonReconnecting       bool
+	daemonReconnectErr       string
 
 	playbackEvents       *control.EventLog
 	eventTrack           *controlSong
@@ -402,25 +415,26 @@ func New(sources *source.Registry, st *store.Store, engine *audio.Engine, syncMg
 		}
 	}
 	m := &Model{
-		ctx:         context.Background(),
-		sources:     sources,
-		store:       st,
-		engine:      engine,
-		quality:     source.QualityAuto,
-		keys:        keys,
-		lyricFocus:  -1,
-		lyricFollow: true,
-		selAnchor:   -1,
-		volume:      0.8,
-		mode:        modeListLoop,
-		state:       audio.StateIdle,
-		searchPage:  1,
-		lrclib:      lrclib.New(),
-		users:       map[source.ID]source.User{},
-		qrCache:     map[source.ID]*qrCacheEntry{},
-		syncMgr:     syncMgr,
-		syncChoices: map[string]syncpkg.Choice{},
-		syncRev:     app.LibraryRevision(),
+		ctx:              context.Background(),
+		sources:          sources,
+		store:            st,
+		engine:           engine,
+		quality:          source.QualityAuto,
+		keys:             keys,
+		lyricFocus:       -1,
+		lyricFollow:      true,
+		selAnchor:        -1,
+		volume:           0.8,
+		mode:             modeListLoop,
+		state:            audio.StateIdle,
+		searchPage:       1,
+		lrclib:           lrclib.New(),
+		users:            map[source.ID]source.User{},
+		qrCache:          map[source.ID]*qrCacheEntry{},
+		syncMgr:          syncMgr,
+		syncChoices:      map[string]syncpkg.Choice{},
+		syncRev:          app.LibraryRevision(),
+		disconnectPolicy: DisconnectSmart,
 
 		playbackEvents: control.NewEventLog(),
 	}
@@ -441,15 +455,21 @@ func New(sources *source.Registry, st *store.Store, engine *audio.Engine, syncMg
 	prefs := app.New(sources, st, nil).Preferences()
 	m.volume = prefs.Volume
 	m.compDB = prefs.CompDB
-	m.autoGain = prefs.AutoGain && engine.AutoGainSupported()
+	if engine != nil {
+		m.autoGain = prefs.AutoGain && engine.AutoGainSupported()
+	} else {
+		m.autoGain = prefs.AutoGain
+	}
 	m.mode = playMode(prefs.Mode)
 	m.quality = prefs.Quality
 	m.playingPlaylistID = prefs.PlayingPlaylist
 	m.localFirst = prefs.LocalFirst
 	m.mouseOff = !prefs.Mouse || os.Getenv("ZERO_MOUSE") == "0"
-	engine.SetVolume(m.volume)
-	engine.SetCompensationDB(m.compDB)
-	engine.SetAutoGain(m.autoGain)
+	if engine != nil {
+		engine.SetVolume(m.volume)
+		engine.SetCompensationDB(m.compDB)
+		engine.SetAutoGain(m.autoGain)
+	}
 	if cleaned {
 		m.setNotice("已清理旧的远端歌单，按 f 重新导入", false)
 	}
@@ -463,7 +483,7 @@ func New(sources *source.Registry, st *store.Store, engine *audio.Engine, syncMg
 	if themeErr != nil {
 		m.setNotice("主题配置无效，已回退："+themeErr.Error(), true)
 	}
-	if prefs.AutoGain && !m.autoGain {
+	if engine != nil && prefs.AutoGain && !m.autoGain {
 		m.setWarn("当前 ffmpeg 不提供 loudnorm，自动响度均衡已关闭")
 	}
 	return m
@@ -489,14 +509,20 @@ func (m *Model) Init() tea.Cmd {
 	m.nextSessionRefresh = time.Now().Add(sessionRefreshInterval)
 	cmds := []tea.Cmd{
 		tickCmd(),
-		waitEngineCmd(m.engine.Events()),
 		m.startupUsersCmd(),
 		m.loadPlaylistsCmd(),
-		m.restoreQueueCmd(),
 	}
-	if m.startSysmedia() {
-		cmds = append(cmds, waitSysmediaCmd(m.sys))
-		m.publishNowPlaying()
+	if m.isDaemonClient() {
+		cmds = append(cmds, m.daemonFetchSnapshotCmd())
+	} else {
+		if m.engine != nil {
+			cmds = append(cmds, waitEngineCmd(m.engine.Events()))
+		}
+		cmds = append(cmds, m.restoreQueueCmd())
+		if m.startSysmedia() {
+			cmds = append(cmds, waitSysmediaCmd(m.sys))
+			m.publishNowPlaying()
+		}
 	}
 	if m.syncMgr != nil {
 		m.syncMgr.Start()
@@ -590,6 +616,9 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.finishLibraryTask(msg)
 
 	case tea.PasteMsg:
+		if m.daemonDisconnected {
+			return m, nil
+		}
 		m.handlePaste(msg.Content)
 		return m, nil
 
@@ -602,12 +631,46 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case downloadEventMsg:
 		return m.handleDownloadEvent(msg)
 
+	case daemonSnapshotMsg:
+		return m, m.applyDaemonSnapshot(msg)
+
+	case daemonQueueMsg:
+		return m, m.applyDaemonQueue(msg)
+
+	case daemonEventMsg:
+		cmd := m.applyDaemonEvent(msg)
+		return m, tea.Batch(cmd, waitDaemonEventCmd(m.daemon))
+
+	case daemonResyncMsg:
+		return m, tea.Batch(m.daemonFetchSnapshotCmd(), waitDaemonEventCmd(m.daemon))
+
+	case daemonRPCResultMsg:
+		if msg.err != nil {
+			m.setError(msg.err)
+		} else if msg.notice != "" {
+			m.setNotice(msg.notice, false)
+		}
+		return m, nil
+
+	case daemonDisconnectedMsg:
+		return m.handleDaemonDisconnected(msg)
+
+	case daemonReconnectedMsg:
+		return m.handleDaemonReconnected(msg)
+
 	case tickMsg:
+		if m.daemonDisconnected {
+			return m, tickCmd()
+		}
 		var tick player.TickResult
-		wasPlaying := m.state == audio.StatePlaying
-		m.withController(func(c *player.Controller) { tick = c.Tick(time.Now()) })
-		if wasPlaying && m.state == audio.StatePaused {
-			m.recordPlaybackPause("sleep_timer")
+		if m.isDaemonClient() {
+			m.tickDaemonPosition()
+		} else {
+			wasPlaying := m.state == audio.StatePlaying
+			m.withController(func(c *player.Controller) { tick = c.Tick(time.Now()) })
+			if wasPlaying && m.state == audio.StatePaused {
+				m.recordPlaybackPause("sleep_timer")
+			}
 		}
 		if len(m.lyricLines) > 0 {
 			// 前奏/回退到第一句之前时 ActiveIndex 返回 -1，也要如实写回，
@@ -638,10 +701,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				cmds = append(cmds, m.refreshSessionsCmd())
 			}
 		}
-		if cmd := m.syncArtwork(); cmd != nil {
-			cmds = append(cmds, cmd)
+		if !m.isDaemonClient() {
+			if cmd := m.syncArtwork(); cmd != nil {
+				cmds = append(cmds, cmd)
+			}
+			m.publishNowPlaying()
 		}
-		m.publishNowPlaying()
 		return m, tea.Batch(cmds...)
 
 	case engineEventMsg:
@@ -1249,6 +1314,9 @@ func (m *Model) finishStart(song store.Song, stream source.Stream, clip store.Cl
 }
 
 func (m *Model) handleKey(key tea.Key) (tea.Model, tea.Cmd) {
+	if m.daemonDisconnected {
+		return m.handleDaemonDisconnectKey(key)
+	}
 	if m.menu != nil {
 		return m.handleMenuKey(key)
 	}
@@ -1380,14 +1448,11 @@ func (m *Model) handleKey(key tea.Key) (tea.Model, tea.Cmd) {
 		m.view = viewLogin
 		return m, m.ensureLoginQR()
 	case m.match(keymap.Mute, key):
-		m.toggleMute()
-		return m, nil
+		return m, m.toggleMute()
 	case m.match(keymap.Quality, key):
-		m.cycleQuality()
-		return m, nil
+		return m, m.cycleQuality()
 	case m.match(keymap.Sleep, key):
-		m.cycleSleep()
-		return m, nil
+		return m, m.cycleSleep()
 	// 歌词偏移在任意视图都能调，底部的常驻歌词条会立刻反映结果。
 	case m.match(keymap.OffsetDown, key):
 		return m, m.shiftLyrics(-500)
@@ -1526,26 +1591,19 @@ func (m *Model) handleCommonPlaybackKey(key tea.Key) (tea.Model, tea.Cmd) {
 	case m.match(keymap.SeekFwd10, key):
 		return m, m.seekBy(10 * time.Second)
 	case m.match(keymap.VolumeUp, key):
-		m.changeVolume(0.05)
-		return m, nil
+		return m, m.changeVolume(0.05)
 	case m.match(keymap.VolumeDown, key):
-		m.changeVolume(-0.05)
-		return m, nil
+		return m, m.changeVolume(-0.05)
 	case m.match(keymap.CompUp, key):
-		m.changeComp(1)
-		return m, nil
+		return m, m.changeComp(1)
 	case m.match(keymap.CompDown, key):
-		m.changeComp(-1)
-		return m, nil
+		return m, m.changeComp(-1)
 	case m.match(keymap.SongCompUp, key):
-		m.changeSongComp(1)
-		return m, nil
+		return m, m.changeSongComp(1)
 	case m.match(keymap.SongCompDown, key):
-		m.changeSongComp(-1)
-		return m, nil
+		return m, m.changeSongComp(-1)
 	case m.match(keymap.Mode, key):
-		m.setMode((m.mode + 1) % modeCount)
-		return m, nil
+		return m, m.setMode((m.mode + 1) % modeCount)
 	case m.match(keymap.PageUp, key):
 		return m, m.pageMove(-1)
 	case m.match(keymap.PageDown, key):
@@ -1935,6 +1993,13 @@ func (m *Model) playLocalResult(idx int) tea.Cmd {
 			queueIdx = 0
 		}
 	}
+	if m.isDaemonClient() {
+		playlistID := ""
+		if m.searchMode == searchLocalPlaylist {
+			playlistID = m.currentPlaylistID()
+		}
+		return m.daemonPlayBatch("play", playlistID, queue, queueIdx, "")
+	}
 	if m.searchMode == searchLocalPlaylist {
 		m.setPlayingPlaylist(m.currentPlaylistID())
 	} else {
@@ -2298,6 +2363,21 @@ func (m *Model) playPlaylistAt(idx int, randomFirst bool) tea.Cmd {
 	for i := range m.songs {
 		queue[i] = store.NormalizeSong(m.songs[i])
 	}
+	if m.isDaemonClient() {
+		notice := ""
+		if p, ok := m.currentPlaylist(); ok {
+			queueLabel := "已载入队列"
+			if m.mode == modeShuffle {
+				queueLabel = "已洗牌入队"
+			}
+			notice = fmt.Sprintf("播放歌单：%s（%d 首，%s）", p.Title, len(queue), queueLabel)
+		}
+		playlistID := ""
+		if randomFirst {
+			playlistID = m.currentPlaylistID()
+		}
+		return m.daemonPlayBatch("play", playlistID, queue, idx, notice)
+	}
 	m.setPlayingPlaylist(m.currentPlaylistID())
 	if randomFirst && m.mode == modeShuffle {
 		m.withQueueChange("replace", func(c *player.Controller) { c.LoadQueueRandom(queue) })
@@ -2319,6 +2399,9 @@ func (m *Model) playQueueIndex(idx int) tea.Cmd {
 	if idx < 0 || idx >= len(m.queue) {
 		return nil
 	}
+	if m.isDaemonClient() {
+		return m.daemonPlayQueueIndex(idx)
+	}
 	m.withController(func(c *player.Controller) { c.SetIndex(idx) })
 	m.queueCursor = m.queueIdx
 	return m.playSong(m.queue[m.queueIdx])
@@ -2327,6 +2410,9 @@ func (m *Model) playQueueIndex(idx int) tea.Cmd {
 func (m *Model) playSearchResult(idx int) tea.Cmd {
 	if idx < 0 || idx >= len(m.searchResults) {
 		return nil
+	}
+	if m.isDaemonClient() {
+		return m.daemonPlaySong(m.searchResultSong(idx), 0)
 	}
 	song := m.ensureStored(m.searchResultSong(idx))
 	m.withQueueChange("enqueue", func(c *player.Controller) {
@@ -2345,6 +2431,9 @@ func (m *Model) playSong(song store.Song) tea.Cmd {
 
 func (m *Model) playSongAt(song store.Song, startAt time.Duration) tea.Cmd {
 	song = store.NormalizeSong(song)
+	if m.isDaemonClient() {
+		return m.daemonPlaySong(song, startAt)
+	}
 	// 绑定浮层只服务打开时那首歌；切歌后关掉，避免误绑。
 	if m.lyricBind != nil && m.lyricBind.song.ID != song.ID {
 		m.lyricBind = nil
@@ -2369,9 +2458,14 @@ func (m *Model) playSongAt(song store.Song, startAt time.Duration) tea.Cmd {
 }
 
 // setMode 切换播放模式；进入/离开随机模式时重建队列顺序。
-func (m *Model) setMode(next playMode) {
+func (m *Model) setMode(next playMode) tea.Cmd {
 	if next == m.mode {
-		return
+		return nil
+	}
+	if m.isDaemonClient() {
+		return m.daemonRPCCmd("player.mode", map[string]string{
+			"mode": eventPlayMode(next),
+		}, "播放模式："+next.String())
 	}
 	previous := m.mode
 	if next == modeShuffle {
@@ -2401,6 +2495,7 @@ func (m *Model) setMode(next playMode) {
 	m.setNotice("播放模式："+label, false)
 	// 面板打开时立刻同步图标；sysCommandMsg 之后还会再发布一次，第二次是空操作。
 	m.publishNowPlaying()
+	return nil
 }
 
 // startShuffleQueue 按当前随机模式重排队列；恢复会话时用。
@@ -2421,6 +2516,9 @@ func (m *Model) loadQueue(queue []store.Song, idx int) {
 
 // advance 按播放模式前进到下一首；列表循环/顺序模式优先使用预解析结果。
 func (m *Model) advance() tea.Cmd {
+	if m.isDaemonClient() {
+		return m.daemonRPCCmd("player.next", nil, "")
+	}
 	var song store.Song
 	var ok bool
 	m.withController(func(c *player.Controller) { song, _, ok = c.Next() })
@@ -2443,6 +2541,9 @@ func (m *Model) advance() tea.Cmd {
 
 // rewind 回到上一首。
 func (m *Model) rewind() tea.Cmd {
+	if m.isDaemonClient() {
+		return m.daemonRPCCmd("player.prev", nil, "")
+	}
 	var song store.Song
 	var ok bool
 	m.withController(func(c *player.Controller) { song, _, ok = c.Prev() })
@@ -2455,6 +2556,9 @@ func (m *Model) rewind() tea.Cmd {
 
 // togglePlayback 统一处理「起播 / 暂停 / 继续」。恢复出来的会话在第一次 space 时才起播。
 func (m *Model) togglePlayback() tea.Cmd {
+	if m.isDaemonClient() {
+		return m.daemonRPCCmd("player.toggle", nil, "")
+	}
 	wasPaused := m.state == audio.StatePaused
 	var res player.ToggleResult
 	m.withController(func(c *player.Controller) { res = c.Toggle() })
@@ -2615,6 +2719,9 @@ func (m *Model) seekBy(delta time.Duration) tea.Cmd {
 }
 
 func (m *Model) seekPosition(position time.Duration, absolute bool) tea.Cmd {
+	if m.isDaemonClient() {
+		return m.daemonSeek(position, absolute)
+	}
 	if m.current == nil {
 		return nil
 	}
@@ -2670,48 +2777,97 @@ func (m *Model) seekPosition(position time.Duration, absolute bool) tea.Cmd {
 	return nil
 }
 
-func (m *Model) changeVolume(delta float64) {
+func (m *Model) changeVolume(delta float64) tea.Cmd {
+	if m.isDaemonClient() {
+		v := clamp01(m.volume + delta)
+		m.volume = v
+		return m.daemonRPCCmd("player.volume", map[string]float64{"volume": v}, fmt.Sprintf("音量 %d%%", int(v*100)))
+	}
 	m.setPlaybackVolume(m.volume + delta)
 	m.setNotice(fmt.Sprintf("音量 %d%%", int(m.volume*100)), false)
+	return nil
 }
 
-func (m *Model) toggleMute() {
+func (m *Model) toggleMute() tea.Cmd {
+	if m.isDaemonClient() {
+		next := !m.muted
+		m.muted = next
+		notice := fmt.Sprintf("取消静音 · 音量 %d%%", int(m.volume*100))
+		if next {
+			notice = "已静音 · M 恢复"
+		}
+		return m.daemonSetSetting("muted", next, notice)
+	}
 	m.withController(func(c *player.Controller) { c.ToggleMute() })
 	if m.muted {
 		m.setNotice("已静音 · M 恢复", false)
 	} else {
 		m.setNotice(fmt.Sprintf("取消静音 · 音量 %d%%", int(m.volume*100)), false)
 	}
+	return nil
 }
 
-func (m *Model) cycleQuality() {
+func (m *Model) cycleQuality() tea.Cmd {
+	if m.isDaemonClient() {
+		next := source.QualityAuto
+		switch m.quality {
+		case source.QualityAuto:
+			next = source.QualityHigh
+		case source.QualityHigh:
+			next = source.QualityLossless
+		default:
+			next = source.QualityAuto
+		}
+		m.quality = next
+		return m.daemonSetSetting("quality", qualityName(next), "音质偏好："+m.qualityPrefLabel()+"（下一首生效）")
+	}
 	m.withController(func(c *player.Controller) { c.CycleQuality() })
 	m.service().SaveQuality(m.quality)
 	m.setNotice("音质偏好："+m.qualityPrefLabel()+"（下一首生效）", false)
+	return nil
 }
 
-func (m *Model) cycleSleep() {
+func (m *Model) cycleSleep() tea.Cmd {
+	if m.isDaemonClient() {
+		return m.daemonCycleSleep()
+	}
 	var until time.Time
 	m.withController(func(c *player.Controller) { until = c.CycleSleep() })
 	if until.IsZero() {
 		m.setNotice("睡眠定时已关闭", false)
-		return
+		return nil
 	}
 	m.setNotice(fmt.Sprintf("睡眠定时：%d 分钟后暂停", int(time.Until(until).Minutes())), false)
+	return nil
 }
 
-func (m *Model) changeComp(delta float64) {
+func (m *Model) changeComp(delta float64) tea.Cmd {
+	if m.isDaemonClient() {
+		next := clampFloat(m.compDB+delta, -20, 12)
+		m.compDB = next
+		return m.daemonSetSetting("comp_db", next, fmt.Sprintf("全局音量补偿 %+.0f dB", next))
+	}
 	next := m.compDB + delta
 	m.withController(func(c *player.Controller) { c.SetCompDB(next) })
 	m.service().SaveCompDB(m.compDB)
 	m.setNotice(fmt.Sprintf("全局音量补偿 %+.0f dB", m.compDB), false)
+	return nil
 }
 
 // changeSongComp 调整当前曲目的额外补偿；它叠加在全局补偿之上，只影响这首歌。
-func (m *Model) changeSongComp(delta float64) {
+func (m *Model) changeSongComp(delta float64) tea.Cmd {
 	if m.current == nil {
 		m.setNotice("先播放一首歌，再调单曲音量补偿", true)
-		return
+		return nil
+	}
+	if m.isDaemonClient() {
+		next := clampFloat(m.songCompDB+delta, -12, 12)
+		m.songCompDB = next
+		notice := fmt.Sprintf("单曲音量补偿 %+.0f dB（全局 %+.0f dB）", next, m.compDB)
+		if next == 0 {
+			notice = fmt.Sprintf("单曲音量补偿 0 dB（跟随全局 %+.0f dB）", m.compDB)
+		}
+		return m.daemonSetSetting("song_comp_db", next, notice)
 	}
 	songID := m.current.ID
 	next := m.songCompDB + delta
@@ -2719,9 +2875,10 @@ func (m *Model) changeSongComp(delta float64) {
 	m.service().SaveSongCompDB(songID, m.songCompDB)
 	if m.songCompDB == 0 {
 		m.setNotice(fmt.Sprintf("单曲音量补偿 0 dB（跟随全局 %+.0f dB）", m.compDB), false)
-		return
+		return nil
 	}
 	m.setNotice(fmt.Sprintf("单曲音量补偿 %+.0f dB（全局 %+.0f dB）", m.songCompDB, m.compDB), false)
+	return nil
 }
 
 // syncSongComp 在切歌时读取该曲目的额外补偿并应用；没有设置时回到 0。
@@ -2732,6 +2889,14 @@ func (m *Model) syncSongComp(songID string) {
 
 // toggleAutoGain 开关自动响度均衡；当前曲目在播放/暂停中时立即重新起播应用。
 func (m *Model) toggleAutoGain() tea.Cmd {
+	if m.isDaemonClient() {
+		next := !m.autoGain
+		state := "关闭"
+		if next {
+			state = "开启"
+		}
+		return m.daemonSetSetting("auto_gain", next, "自动响度均衡已"+state)
+	}
 	if m.engine != nil && !m.engine.AutoGainSupported() {
 		m.setNotice("当前 ffmpeg 不提供 loudnorm，无法开启自动响度均衡", true)
 		return nil
@@ -2819,6 +2984,9 @@ func (m *Model) enqueueSearchResult(idx int) tea.Cmd {
 }
 
 func (m *Model) enqueueSong(song store.Song) tea.Cmd {
+	if m.isDaemonClient() {
+		return m.daemonRPCCmd("player.enqueue", m.daemonSongParam(song), "已加入队列："+song.Title)
+	}
 	song = m.ensureStored(song)
 	m.withQueueChange("enqueue", func(c *player.Controller) {
 		_ = c.Enqueue(song)
@@ -2831,6 +2999,14 @@ func (m *Model) enqueueSong(song store.Song) tea.Cmd {
 
 // insertNext 把一首歌插到当前曲目之后；已存在时会先移除旧位置，避免重复。
 func (m *Model) insertNext(song store.Song) tea.Cmd {
+	if m.isDaemonClient() {
+		song = store.NormalizeSong(song)
+		if m.current != nil && song.ID == m.current.ID {
+			m.setNotice("这首歌正在播放", false)
+			return nil
+		}
+		return m.daemonRPCCmd("player.insert_next", m.daemonSongParam(song), "下一首播放："+song.Title)
+	}
 	song = m.ensureStored(song)
 	if m.current != nil && song.ID == m.current.ID {
 		m.setNotice("这首歌正在播放", false)
@@ -2845,6 +3021,22 @@ func (m *Model) insertNext(song store.Song) tea.Cmd {
 }
 
 func (m *Model) moveQueueItem(delta int) tea.Cmd {
+	if m.isDaemonClient() {
+		oldCursor := m.queueCursor
+		if oldCursor < 0 || oldCursor >= len(m.queue) {
+			return nil
+		}
+		target := oldCursor + delta
+		if target < 0 || target >= len(m.queue) || target == oldCursor {
+			return nil
+		}
+		m.queueCursor = target
+		return m.daemonRPCCmd("player.queue_move", map[string]any{
+			"index":          oldCursor,
+			"delta":          delta,
+			"queue_revision": m.daemonQueueRev,
+		}, "")
+	}
 	oldCursor := m.queueCursor
 	m.withQueueChange("reorder", func(c *player.Controller) {
 		m.queueCursor = c.MoveItem(oldCursor, delta)
@@ -2867,6 +3059,23 @@ func (m *Model) playQueueItemNext() tea.Cmd {
 		return nil
 	}
 	item := m.queue[cursor]
+	if m.isDaemonClient() {
+		target := m.queueIdx + 1
+		if cursor < m.queueIdx {
+			target = m.queueIdx
+		}
+		delta := target - cursor
+		if delta == 0 {
+			m.setNotice("下一首播放："+item.Title, false)
+			return nil
+		}
+		m.queueCursor = target
+		return m.daemonRPCCmd("player.queue_move", map[string]any{
+			"index":          cursor,
+			"delta":          delta,
+			"queue_revision": m.daemonQueueRev,
+		}, "下一首播放："+item.Title)
+	}
 	m.withQueueChange("reorder", func(c *player.Controller) {
 		m.queueCursor = c.MoveToNext(cursor)
 	})
@@ -2929,6 +3138,16 @@ func (m *Model) removeSelected() tea.Cmd {
 }
 
 func (m *Model) removeQueueItem() tea.Cmd {
+	if m.isDaemonClient() {
+		if m.queueCursor < 0 || m.queueCursor >= len(m.queue) {
+			return nil
+		}
+		removed := m.queue[m.queueCursor]
+		return m.daemonRPCCmd("player.queue_remove", map[string]any{
+			"index":          m.queueCursor,
+			"queue_revision": m.daemonQueueRev,
+		}, "已从队列移除："+removed.Title)
+	}
 	oldLen := len(m.queue)
 	var res player.RemoveResult
 	m.withQueueChange("remove", func(c *player.Controller) {
@@ -2963,7 +3182,14 @@ func (m *Model) removeQueueItem() tea.Cmd {
 }
 
 // clearQueue 清空待播队列，但保留正在播放/暂停的当前曲目，避免「清空即静音」的意外。
-func (m *Model) clearQueue() {
+func (m *Model) clearQueue() tea.Cmd {
+	if m.isDaemonClient() {
+		notice := "已清空队列"
+		if m.current != nil {
+			notice = "已清空队列（保留当前曲目）"
+		}
+		return m.daemonRPCCmd("player.queue_clear", nil, notice)
+	}
 	m.withQueueChange("clear", func(c *player.Controller) { c.Clear() })
 	m.queueCursor = 0
 	m.persistQueue()
@@ -2972,6 +3198,7 @@ func (m *Model) clearQueue() {
 	} else {
 		m.setNotice("已清空队列", false)
 	}
+	return nil
 }
 
 func (m *Model) takePrefetch(song store.Song) (source.Stream, bool) {
@@ -3176,8 +3403,7 @@ func (m *Model) commitPrompt() tea.Cmd {
 		m.setNotice("已删除歌单："+p.Title, false)
 		return m.loadLocalPlaylistsCmd()
 	case promptClearQueue:
-		m.clearQueue()
-		return nil
+		return m.clearQueue()
 	case promptUnlockPlaylist:
 		p, ok := m.currentPlaylist()
 		if !ok {
@@ -3733,6 +3959,17 @@ func (m *Model) loginAppName(id source.ID) string {
 }
 
 func (m *Model) shutdown() {
+	if m.isDaemonClient() {
+		// 关窗不断音：薄客户端退出只断开事件流订阅，不停止后台 zero daemon 播放。
+		m.closeBrowse()
+		m.closeContent()
+		m.cancelDownloads()
+		if m.syncMgr != nil {
+			m.syncMgr.Close()
+		}
+		m.daemon.Close()
+		return
+	}
 	m.cancelPlaybackRequest("shutdown")
 	m.closeBrowse()
 	m.closeContent()

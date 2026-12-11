@@ -135,6 +135,9 @@ func (m *Model) playDownloadIndex(idx int) tea.Cmd {
 		m.setNotice("这条下载记录缺少歌曲元数据，无法播放", true)
 		return nil
 	}
+	if m.isDaemonClient() {
+		return m.daemonPlayBatch("play", "", queue, idx, "")
+	}
 	m.setPlayingPlaylist("")
 	m.loadQueue(queue, idx)
 	return m.playLocalSongCmdAt(song, 0, 0)

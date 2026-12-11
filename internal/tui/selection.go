@@ -248,6 +248,9 @@ func (m *Model) playSelectedSongs() tea.Cmd {
 	for i := range songs {
 		queue[i] = store.NormalizeSong(songs[i])
 	}
+	if m.isDaemonClient() {
+		return m.daemonPlayBatch("play", "", queue, 0, fmt.Sprintf("播放选中：%d 首", len(queue)))
+	}
 	// 队列来自临时选择而不是整个歌单，不再标记来源歌单。
 	m.setPlayingPlaylist("")
 	m.loadQueue(queue, 0)
@@ -263,6 +266,9 @@ func (m *Model) enqueueSelectedSongs() tea.Cmd {
 	}
 	if len(songs) == 1 {
 		return m.enqueueSong(songs[0])
+	}
+	if m.isDaemonClient() {
+		return m.daemonPlayBatch("enqueue", "", songs, 0, fmt.Sprintf("已加入队列：%d 首", len(songs)))
 	}
 	prepared := make([]store.Song, 0, len(songs))
 	for _, song := range songs {
@@ -291,6 +297,9 @@ func (m *Model) insertSelectedNext() tea.Cmd {
 	}
 	if len(songs) == 1 {
 		return m.insertNext(songs[0])
+	}
+	if m.isDaemonClient() {
+		return m.daemonPlayBatch("next", "", songs, 0, fmt.Sprintf("已插到下一首：%d 首", len(songs)))
 	}
 	prepared := make([]store.Song, 0, len(songs))
 	for _, song := range songs {

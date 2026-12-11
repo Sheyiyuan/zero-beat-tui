@@ -49,6 +49,9 @@ func (m *Model) View() tea.View {
 	if m.menu != nil {
 		frame = m.overlayMenu(frame)
 	}
+	if m.daemonDisconnected {
+		frame = overlayBox(frame, m.daemonDisconnectLines(), m.width, m.height)
+	}
 	v := tea.NewView(strings.Join(frame, "\n"))
 	v.AltScreen = true
 	if !m.mouseOff {

@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -262,9 +263,6 @@ func TestSyncPageSwitchesConnectionMode(t *testing.T) {
 	m.syncMgr = mgr
 	m.syncStatus = mgr.Status()
 	m.view = viewSync
-	if !m.syncStatus.KeyMatchesRepo {
-		t.Fatal("初始密钥应匹配仓库")
-	}
 	rows := m.syncRows()
 	idx := -1
 	for i, row := range rows {
@@ -294,9 +292,6 @@ func TestSyncPageSwitchesConnectionMode(t *testing.T) {
 	}
 	if status.Auth != "SSH" {
 		t.Fatalf("认证方式应显示 SSH，实际 %q", status.Auth)
-	}
-	if !status.KeyMatchesRepo {
-		t.Fatal("切换 SSH/HTTPS 不应让本机密钥失效")
 	}
 }
 
@@ -401,34 +396,31 @@ func TestSyncPageTypeToEdit(t *testing.T) {
 	mgr := testSyncManager(t, "https://example.com/zero.git")
 	defer mgr.Close()
 	m.syncMgr = mgr
-	if err := mgr.Client().SetSyncAccounts(true); err != nil {
-		t.Fatal(err)
-	}
 	m.syncStatus = mgr.Status()
 	m.view = viewSync
 	rows := m.syncRows()
-	passIdx := -1
+	remoteIdx := -1
 	for i, row := range rows {
-		if row.action == syncActPass {
-			passIdx = i
+		if row.action == syncActRemote {
+			remoteIdx = i
 		}
 	}
-	if passIdx < 0 {
-		t.Fatal("应有同步口令行")
+	if remoteIdx < 0 {
+		t.Fatal("应有仓库地址行")
 	}
-	m.syncCursor = passIdx
+	m.syncCursor = remoteIdx
 	// 不先按 enter，直接打字应进入编辑并保留已输入的字符。
 	updated, _ := m.Update(keyPress("a", 'a'))
 	m = updated.(*Model)
-	if m.syncEdit != "pass" || m.syncInput != "a" {
-		t.Fatalf("直接打字应进入口令编辑，实际 edit=%q input=%q", m.syncEdit, m.syncInput)
+	if m.syncEdit != "remote" || m.syncInput != "a" {
+		t.Fatalf("直接打字应进入仓库地址编辑，实际 edit=%q input=%q", m.syncEdit, m.syncInput)
 	}
 	updated, _ = m.Update(keyPress("b", 'b'))
 	m = updated.(*Model)
 	if m.syncInput != "ab" {
 		t.Fatalf("后续字符应继续追加，实际 %q", m.syncInput)
 	}
-	// ctrl+a 是快捷键，不应往口令里插一个 a。
+	// ctrl+a 是快捷键，不应往输入框里插一个 a。
 	updated, _ = m.Update(tea.KeyPressMsg(tea.Key{Code: 'a', Text: "a", Mod: tea.ModCtrl}))
 	m = updated.(*Model)
 	if m.syncInput != "ab" {
@@ -438,13 +430,13 @@ func TestSyncPageTypeToEdit(t *testing.T) {
 	// j/k 仍是上下移动，不应被当作输入。
 	m.syncEdit = ""
 	m.syncInput = ""
-	m.syncCursor = passIdx
+	m.syncCursor = remoteIdx
 	updated, _ = m.Update(keyPress("j", 'j'))
 	m = updated.(*Model)
 	if m.syncEdit != "" {
 		t.Fatal("j 不应进入编辑态")
 	}
-	if m.syncCursor == passIdx {
+	if m.syncCursor == remoteIdx {
 		t.Fatal("j 应下移光标")
 	}
 }
@@ -474,56 +466,24 @@ func TestSyncAccountsToggleAndDataOnlyInit(t *testing.T) {
 	if m.syncStatus.SyncAccounts {
 		t.Fatal("login sync must default off")
 	}
-	assertRows := func(enabled bool) {
-		t.Helper()
-		found := false
-		for _, row := range m.syncRows() {
-			if row.action == syncActAccounts {
-				found = true
-			}
-			if !enabled && (row.action == syncActPass || row.action == syncActRotate || row.action == syncActForget || row.action == syncActInit) {
-				t.Fatalf("disabled login sync has unnecessary action: %s", row.action)
-			}
-		}
-		if !found {
-			t.Fatal("missing login sync toggle")
+	for _, row := range m.syncRows() {
+		if row.action == syncActPass || row.action == syncActRotate || row.action == syncActForget || row.action == syncActInit {
+			t.Fatalf("disabled login sync has unnecessary action: %s", row.action)
 		}
 	}
-	assertRows(false)
-	m.syncPass = "must clear this secret"
 	cmd := m.runSyncRow(syncRow{action: syncActAccounts})
 	if cmd == nil {
-		t.Fatal("toggle must persist config")
+		t.Fatal("toggle must return command")
 	}
 	msg := cmd().(syncResultMsg)
-	if msg.err != nil {
-		t.Fatal(msg.err)
+	if !errors.Is(msg.err, syncpkg.ErrAccountsSyncDeprecated) {
+		t.Fatalf("enabling login sync in v1 should return ErrAccountsSyncDeprecated, got %v", msg.err)
 	}
 	m.handleSyncResult(msg)
-	if !mgr.Status().SyncAccounts || !m.syncStatus.SyncAccounts || m.syncPass != "" {
-		t.Fatal("enable must persist and clear passphrase")
-	}
-	foundPass := false
-	for _, row := range m.syncRows() {
-		if row.action == syncActPass {
-			foundPass = true
-		}
-	}
-	if !foundPass {
-		t.Fatal("enabled login sync needs a passphrase entry")
+	if mgr.Status().SyncAccounts || m.syncStatus.SyncAccounts {
+		t.Fatal("login sync must remain disabled in v1")
 	}
 	m.syncAck = true
-	if cmd := m.runSyncRow(syncRow{action: syncActInit}); cmd != nil {
-		t.Fatal("enabled login sync must require a passphrase")
-	}
-	cmd = m.runSyncRow(syncRow{action: syncActAccounts})
-	msg = cmd().(syncResultMsg)
-	if msg.err != nil {
-		t.Fatal(msg.err)
-	}
-	m.handleSyncResult(msg)
-	m.syncStatus.LastSyncAt = time.Now()
-	assertRows(false)
 	m.syncStatus.LastSyncAt = time.Time{}
 	m.syncPass = ""
 	if cmd := m.runSyncRow(syncRow{action: syncActInit}); cmd == nil {

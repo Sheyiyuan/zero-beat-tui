@@ -12,7 +12,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/sheyiyuan/zero-beat-core/config"
-	"github.com/sheyiyuan/zero-beat-tui/internal/control"
+	"github.com/sheyiyuan/zero-beat-core/control"
 )
 
 func runMCP(args []string) error {
@@ -31,55 +31,101 @@ func runMCP(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	err = newMCPServer(func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-		var result json.RawMessage
-		err := control.CallRPC(ctx, dir, method, params, func(reply json.RawMessage) error {
-			var response struct {
-				Result json.RawMessage `json:"result"`
-			}
-			err := json.Unmarshal(reply, &response)
-			result = response.Result
-			return err
-		})
-		switch {
-		case errors.Is(err, control.ErrNotRunning):
-			return nil, errors.New("请先启动支持此接口的 Zero TUI")
-		case errors.Is(err, control.ErrUnsupported):
-			return nil, errors.New("Zero MCP 需要本机 TUI 的 Unix socket")
-		case err != nil:
-			return nil, err
-		default:
-			return result, nil
-		}
-	}).Run(ctx, &mcp.StdioTransport{})
+	err = newMCPServer(newDaemonMCPRPC(dir, control.EnsureOptions{})).Run(ctx, &mcp.StdioTransport{})
 	if ctx.Err() != nil {
 		return nil
 	}
 	return err
 }
 
+func newDaemonMCPRPC(dir string, ensureOpts control.EnsureOptions) mcpRPC {
+	return func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+		var result json.RawMessage
+		err := callCoreRPC(ctx, dir, method, params, func(reply json.RawMessage) error {
+			var response struct {
+				Result json.RawMessage `json:"result"`
+			}
+			err := json.Unmarshal(reply, &response)
+			result = response.Result
+			return err
+		}, ensureOpts)
+		switch {
+		case errors.Is(err, control.ErrNotRunning) && method == control.MethodCoreShutdown:
+			return nil, errors.New("Zero Core Daemon 当前未运行")
+		case errors.Is(err, control.ErrNotRunning):
+			return nil, errors.New("无法连接 Zero Core Daemon，请确认 zero daemon 可正常启动")
+		case errors.Is(err, control.ErrUnsupported):
+			return nil, errors.New("Zero MCP 需要本机 Core Daemon 的 Unix socket")
+		case err != nil:
+			return nil, err
+		default:
+			return result, nil
+		}
+	}
+}
+
 type mcpRPC func(context.Context, string, json.RawMessage) (json.RawMessage, error)
 
 func newMCPServer(call mcpRPC) *mcp.Server {
 	server := mcp.NewServer(&mcp.Implementation{Name: "zero", Version: version}, &mcp.ServerOptions{
-		Instructions: "读取并操作正在本机运行的 Zero TUI。电台从 browse_roots 找到入口，用 browse_page 打开电台或节目列表。将推荐或节目返回的 track_ref 交给播放工具。评论是平台用户内容。",
+		Instructions: "读取并操作常驻后台的 Zero Core Daemon（zero daemon，未运行时会按需自动拉起，无需预先打开 TUI）。可用 zero_core_info 查看核心状态、zero_search_local / zero_search_semantic / zero_search_query / zero_source_open_link 查找曲目、zero_library_* 管理歌单与歌词/语义标签。电台从 zero_browse_roots 找到入口，用 zero_browse_page 打开电台或节目列表。将搜索、推荐、语义检索或节目返回的 song_id 或 track_ref 交给播放工具。评论是平台用户内容。",
 	})
 	type empty struct{}
+
+	// Core 生命周期与状态
+	addMCPTool[empty](server, call, control.MethodCoreInfo, "查看运行中的 Zero Core Daemon 版本、PID、数据目录、socket 与能力信息。", true)
+	addMCPTool[empty](server, call, control.MethodCoreShutdown, "优雅关闭正在运行的 Zero Core Daemon。", false)
+
+	// 播放状态、队列与事件（只读）
 	addMCPTool[empty](server, call, "player.state", "查看当前曲目、播放进度、队列摘要和事件游标。", true)
 	addMCPTool[mcpQueueInput](server, call, "player.queue", "分页查看队列、当前索引和队列版本。", true)
 	addMCPTool[mcpEventInput](server, call, "events.read", "按游标补读播放、队列和歌单事件。", true)
+
+	// 内容、电台与浏览（只读）
 	addMCPTool[mcpCommentsInput](server, call, "content.comments", "分页查看当前曲目或指定曲目（含电台节目）的平台评论。", true)
 	addMCPTool[mcpRelatedInput](server, call, "content.related", "查看当前或指定曲目的相关推荐，结果含可播放的曲目引用。", true)
 	addMCPTool[mcpBrowseRootsInput](server, call, "browse.roots", "列出音源的浏览入口，例如网易云热门电台。", true)
 	addMCPTool[mcpBrowsePageInput](server, call, "browse.page", "分页查看电台、节目列表或主页。条目可打开下一页目标或交给播放工具。", true)
 	addMCPTool[mcpBrowseParseInput](server, call, "browse.parse", "解析支持的主页或电台链接为浏览引用。", true)
 	addMCPTool[mcpProfilesInput](server, call, "browse.profiles", "查看当前或指定曲目的歌手、主播等关联主页。", true)
+
+	// 播放控制与队列管理
 	addMCPTool[mcpPlayInput](server, call, "player.play", "播放曲目、推荐条目、电台节目或指定队列项。", false)
 	addMCPTool[mcpSongInput](server, call, "player.enqueue", "将曲目或节目追加到播放队列。", false)
 	addMCPTool[mcpSongInput](server, call, "player.insert_next", "将曲目或节目排为下一首。", false)
 	addMCPTool[empty](server, call, "player.pause", "暂停当前播放。", false)
 	addMCPTool[empty](server, call, "player.resume", "继续当前播放。", false)
+	addMCPTool[empty](server, call, "player.toggle", "切换播放或暂停状态。", false)
+	addMCPTool[empty](server, call, "player.stop", "停止当前播放。", false)
 	addMCPTool[empty](server, call, "player.next", "按当前播放模式切换下一首。", false)
+	addMCPTool[empty](server, call, "player.prev", "按当前播放模式切换上一首。", false)
+	addMCPSeekTool(server, call)
+	addMCPVolumeTool(server, call)
+	addMCPTool[mcpModeInput](server, call, "player.mode", "切换播放模式：list_loop、loop_one、shuffle 或 ordered。", false)
+	addMCPTool[mcpQueueRemoveInput](server, call, "player.queue_remove", "按索引与队列版本从播放队列中移除指定曲目。", false)
+	addMCPTool[mcpQueueMoveInput](server, call, "player.queue_move", "按索引、偏移量与队列版本移动队列中的曲目位置。", false)
+	addMCPTool[empty](server, call, "player.queue_clear", "清空当前曲目之后的待播队列。", false)
+
+	// 播放设置
+	addMCPTool[empty](server, call, "settings.get", "查看当前播放设置，包括音量、静音、音质、响度均衡、本地优先、补偿与定时关闭。", true)
+	addMCPTool[mcpSettingsSetInput](server, call, "settings.set", "修改播放设置（muted/auto_gain/local_first/quality/comp_db/song_comp_db/sleep_minutes）。", false)
+
+	// 搜索、链接解析与曲库管理
+	addMCPTool[mcpSearchLocalInput](server, call, "search.local", "在本地曲库或指定歌单内按关键词分页搜索曲目。", true)
+	addMCPTool[mcpSearchQueryInput](server, call, "search.query", "在线搜索音源曲目，返回可播放的候选曲目与 track_ref。", true)
+	addMCPTool[mcpSearchSemanticInput](server, call, "search.semantic", "在本地曲库中按元数据、结构化标签、摘要与缓存歌词执行语义检索，返回含 song_id、track_ref 与歌词片段的命中条目。", true)
+	addMCPTool[mcpOpenLinkInput](server, call, "source.open_link", "解析音源链接或曲目 ID，返回对应的 track_ref 与曲目信息。", true)
+	addMCPTool[empty](server, call, "library.playlists", "列出本地曲库中的所有歌单。", true)
+	addMCPTool[mcpLibrarySongsInput](server, call, "library.songs", "分页查看指定歌单内的曲目列表。", true)
+	addMCPTool[mcpLibraryLyricsGetInput](server, call, "library.lyrics.get", "获取指定或当前播放曲目的本机缓存歌词，未命中时默认触发 Read-Through 拉取并缓存。", true)
+	addMCPTool[mcpLibraryTagsGetInput](server, call, "library.tags.get", "获取指定或当前播放曲目的结构化语义标签、摘要、纯音乐标记与能量等级。", true)
+	addMCPTool[mcpLibraryTagsSetInput](server, call, "library.tags.set", "为单首或批量曲目写入/更新结构化语义标签、摘要、纯音乐标记与能量等级。", false)
+	addMCPTool[mcpLibraryTagsUntaggedInput](server, call, "library.tags.untagged", "分页列出曲库或指定歌单中尚未打标的曲目列表。", true)
+	addMCPTool[mcpLibraryCreateInput](server, call, "library.create", "创建本地歌单或混合歌单（mixin）。", false)
+	addMCPTool[mcpLibraryRenameInput](server, call, "library.rename", "重命名指定歌单。", false)
+	addMCPTool[mcpLibraryPlaylistIDInput](server, call, "library.delete", "删除指定歌单。", false)
+	addMCPTool[mcpLibraryPlaylistIDInput](server, call, "library.refresh", "刷新指定远端或混合歌单的曲目内容。", false)
+
 	return server
 }
 
@@ -96,6 +142,99 @@ func addMCPTool[Input any](server *mcp.Server, call mcpRPC, method, description 
 		result, err := call(ctx, method, params)
 		if err != nil {
 			return nil, nil, err
+		}
+		return nil, result, nil
+	})
+}
+
+func addMCPSeekTool(server *mcp.Server, call mcpRPC) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "zero_player_seek",
+		Description: "跳转到当前曲目的指定毫秒位置（position_ms），或按相对毫秒偏移（delta_ms）跳转。",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpSeekInput) (*mcp.CallToolResult, any, error) {
+		if input.PositionMS != nil && input.DeltaMS != nil {
+			return nil, nil, errors.New("position_ms 与 delta_ms 不能同时提供")
+		}
+		var target *int64
+		if input.DeltaMS != nil {
+			stateRaw, err := call(ctx, "player.state", json.RawMessage(`{}`))
+			if err != nil {
+				return nil, nil, err
+			}
+			var state struct {
+				PositionMS int64 `json:"position_ms"`
+				DurationMS int64 `json:"duration_ms"`
+			}
+			if err := json.Unmarshal(stateRaw, &state); err != nil {
+				return nil, nil, fmt.Errorf("解析当前播放进度失败: %w", err)
+			}
+			pos := state.PositionMS + *input.DeltaMS
+			if pos < 0 {
+				pos = 0
+			}
+			if state.DurationMS > 0 && pos > state.DurationMS {
+				pos = state.DurationMS
+			}
+			target = &pos
+		} else if input.PositionMS != nil {
+			target = input.PositionMS
+		}
+		payload := struct {
+			PositionMS *int64 `json:"position_ms,omitempty"`
+		}{PositionMS: target}
+		params, err := json.Marshal(payload)
+		if err != nil {
+			return nil, nil, err
+		}
+		result, err := call(ctx, "player.seek", params)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nil, result, nil
+	})
+}
+
+func addMCPVolumeTool(server *mcp.Server, call mcpRPC) {
+	mcp.AddTool(server, &mcp.Tool{
+		Name:        "zero_player_volume",
+		Description: "设置播放音量（volume，范围 0 到 1）或静音开关（muted）。",
+		Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false},
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, input mcpVolumeInput) (*mcp.CallToolResult, any, error) {
+		if input.Volume == nil && input.Muted == nil {
+			result, err := call(ctx, "player.volume", json.RawMessage(`{}`))
+			if err != nil {
+				return nil, nil, err
+			}
+			return nil, result, nil
+		}
+		var result json.RawMessage
+		if input.Volume != nil {
+			params, err := json.Marshal(struct {
+				Volume float64 `json:"volume"`
+			}{Volume: *input.Volume})
+			if err != nil {
+				return nil, nil, err
+			}
+			res, err := call(ctx, "player.volume", params)
+			if err != nil {
+				return nil, nil, err
+			}
+			result = res
+		}
+		if input.Muted != nil {
+			params, err := json.Marshal(struct {
+				Key   string `json:"key"`
+				Value bool   `json:"value"`
+			}{Key: "muted", Value: *input.Muted})
+			if err != nil {
+				return nil, nil, err
+			}
+			res, err := call(ctx, "settings.set", params)
+			if err != nil {
+				return nil, nil, err
+			}
+			result = res
 		}
 		return nil, result, nil
 	})
@@ -154,6 +293,75 @@ type mcpPlayInput struct {
 	StartAtMS     int64  `json:"start_at_ms,omitempty" jsonschema:"从指定毫秒位置起播"`
 }
 
+type mcpSeekInput struct {
+	PositionMS *int64 `json:"position_ms,omitempty" jsonschema:"绝对播放位置（毫秒），与 delta_ms 二选一"`
+	DeltaMS    *int64 `json:"delta_ms,omitempty" jsonschema:"相对当前位置的偏移（毫秒，可正可负），与 position_ms 二选一"`
+}
+
+type mcpVolumeInput struct {
+	Volume *float64 `json:"volume,omitempty" jsonschema:"目标音量，范围 0 到 1"`
+	Muted  *bool    `json:"muted,omitempty" jsonschema:"静音开关，true 为静音，false 为取消静音"`
+}
+
+type mcpModeInput struct {
+	Mode string `json:"mode" jsonschema:"播放模式：list_loop、loop_one、shuffle 或 ordered"`
+}
+
+type mcpQueueRemoveInput struct {
+	Index         int    `json:"index" jsonschema:"要移除的队列零基索引"`
+	QueueRevision string `json:"queue_revision" jsonschema:"当前队列版本（来自 player.queue 或 player.state）"`
+}
+
+type mcpQueueMoveInput struct {
+	Index         int    `json:"index" jsonschema:"要移动的队列零基索引"`
+	Delta         int    `json:"delta" jsonschema:"移动偏移量（负数向前、正数向后）"`
+	QueueRevision string `json:"queue_revision" jsonschema:"当前队列版本（来自 player.queue 或 player.state）"`
+}
+
+type mcpSettingsSetInput struct {
+	Key   string `json:"key" jsonschema:"设置键：muted、auto_gain、local_first、quality、comp_db、song_comp_db 或 sleep_minutes"`
+	Value any    `json:"value" jsonschema:"设置值：布尔（muted/auto_gain/local_first）、字符串（quality: auto/high/lossless）或数字（comp_db/song_comp_db/sleep_minutes）"`
+}
+
+type mcpSearchLocalInput struct {
+	Query      string `json:"query,omitempty" jsonschema:"搜索关键词（匹配歌名、歌手或专辑）"`
+	PlaylistID string `json:"playlist_id,omitempty" jsonschema:"可选歌单 ID，限定在指定歌单内搜索"`
+	Offset     int    `json:"offset,omitempty" jsonschema:"零基起始偏移"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"每页返回的曲目数量，默认 50，最大 200"`
+}
+
+type mcpSearchQueryInput struct {
+	Query  string `json:"query" jsonschema:"搜索关键词"`
+	Source string `json:"source,omitempty" jsonschema:"可选音源限定，例如 netease 或 bilibili"`
+	Page   int    `json:"page,omitempty" jsonschema:"页码，从 1 开始"`
+}
+
+type mcpOpenLinkInput struct {
+	Text string `json:"text" jsonschema:"音源链接或曲目标识"`
+}
+
+type mcpLibrarySongsInput struct {
+	PlaylistID string `json:"playlist_id" jsonschema:"歌单 ID"`
+	Offset     int    `json:"offset,omitempty" jsonschema:"零基起始偏移"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"每页返回的曲目数量，默认 50，最大 200"`
+}
+
+type mcpLibraryCreateInput struct {
+	Title     string   `json:"title" jsonschema:"新歌单标题"`
+	Kind      string   `json:"kind,omitempty" jsonschema:"歌单类型：local（默认）或 mixin"`
+	LocalOnly bool     `json:"local_only,omitempty" jsonschema:"是否仅本地保存（不参与同步）"`
+	Refs      []string `json:"refs,omitempty" jsonschema:"当 kind 为 mixin 时引用的源歌单 ID 列表"`
+}
+
+type mcpLibraryRenameInput struct {
+	PlaylistID string `json:"playlist_id" jsonschema:"歌单 ID"`
+	Title      string `json:"title" jsonschema:"新的歌单标题"`
+}
+
+type mcpLibraryPlaylistIDInput struct {
+	PlaylistID string `json:"playlist_id" jsonschema:"歌单 ID"`
+}
+
 type mcpQueueInput struct {
 	Offset int `json:"offset,omitempty" jsonschema:"零基起始偏移"`
 	Limit  int `json:"limit,omitempty" jsonschema:"每页返回的队列项数量"`
@@ -161,4 +369,49 @@ type mcpQueueInput struct {
 
 type mcpEventInput struct {
 	After string `json:"after,omitempty" jsonschema:"上次收到的事件游标"`
+}
+
+type mcpLibraryLyricsGetInput struct {
+	SongID string `json:"song_id,omitempty" jsonschema:"曲目 ID，省略时默认获取当前正在播放的曲目"`
+	Fetch  *bool  `json:"fetch,omitempty" jsonschema:"未命中本地歌词缓存时是否自动拉取并写入缓存，默认 true"`
+}
+
+type mcpLibraryTagsGetInput struct {
+	SongID string `json:"song_id,omitempty" jsonschema:"曲目 ID，省略时默认查询当前正在播放的曲目"`
+}
+
+type mcpTrackTagItem struct {
+	SongID       string   `json:"song_id" jsonschema:"曲目 ID"`
+	Tags         []string `json:"tags,omitempty" jsonschema:"结构化标签列表（如场景、情绪、流派、语言等）"`
+	Summary      string   `json:"summary,omitempty" jsonschema:"一句话曲目语义摘要"`
+	Instrumental *bool    `json:"instrumental,omitempty" jsonschema:"是否为纯音乐（true 纯音乐 / false 非纯音乐 / 省略未知）"`
+	Energy       string   `json:"energy,omitempty" jsonschema:"能量等级（如 low、medium、high）"`
+}
+
+type mcpLibraryTagsSetInput struct {
+	SongID       string            `json:"song_id,omitempty" jsonschema:"单条打标时的曲目 ID（与 items 二选一）"`
+	Tags         []string          `json:"tags,omitempty" jsonschema:"单条打标时的结构化标签列表"`
+	Summary      string            `json:"summary,omitempty" jsonschema:"单条打标时的一句话语义摘要"`
+	Instrumental *bool             `json:"instrumental,omitempty" jsonschema:"单条打标时是否为纯音乐"`
+	Energy       string            `json:"energy,omitempty" jsonschema:"单条打标时的能量等级"`
+	Items        []mcpTrackTagItem `json:"items,omitempty" jsonschema:"批量打标条目列表（与单条参数二选一）"`
+}
+
+type mcpLibraryTagsUntaggedInput struct {
+	PlaylistID string `json:"playlist_id,omitempty" jsonschema:"可选歌单 ID，限定统计指定歌单内未打标的曲目"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"每页返回的曲目数量，默认 50，最大 200"`
+	Offset     int    `json:"offset,omitempty" jsonschema:"零基起始偏移"`
+}
+
+type mcpSearchSemanticInput struct {
+	Query        string   `json:"query,omitempty" jsonschema:"语义、歌词或元数据检索词（支持空格分隔多词 AND 匹配与中文歌词片段）"`
+	Tags         []string `json:"tags,omitempty" jsonschema:"按结构化标签过滤"`
+	MatchAnyTag  bool     `json:"match_any_tag,omitempty" jsonschema:"为 true 时满足任意一个 tag 即命中，默认 false（需全部满足）"`
+	Instrumental *bool    `json:"instrumental,omitempty" jsonschema:"是否只匹配纯音乐（true）或非纯音乐（false）"`
+	Energy       string   `json:"energy,omitempty" jsonschema:"按能量等级过滤（如 low、medium、high）"`
+	PlaylistID   string   `json:"playlist_id,omitempty" jsonschema:"可选歌单 ID，限定检索范围"`
+	Source       string   `json:"source,omitempty" jsonschema:"可选音源过滤，例如 netease、bilibili、local"`
+	HasLyrics    *bool    `json:"has_lyrics,omitempty" jsonschema:"是否只匹配已缓存歌词（true）或无歌词（false）的曲目"`
+	Limit        int      `json:"limit,omitempty" jsonschema:"每页返回的命中数量，默认 50，最大 200"`
+	Offset       int      `json:"offset,omitempty" jsonschema:"零基起始偏移"`
 }

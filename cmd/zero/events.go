@@ -11,7 +11,7 @@ import (
 	"syscall"
 
 	"github.com/sheyiyuan/zero-beat-core/config"
-	"github.com/sheyiyuan/zero-beat-tui/internal/control"
+	"github.com/sheyiyuan/zero-beat-core/control"
 )
 
 func runEvents(args []string) error {
@@ -37,9 +37,9 @@ func runEvents(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	encoder := json.NewEncoder(os.Stdout)
-	err = control.ReadEvents(ctx, dir, *after, *follow, func(batch control.EventBatch) error {
+	err = readCoreEvents(ctx, dir, *after, *follow, func(batch control.EventBatch) error {
 		return encoder.Encode(batch)
-	})
+	}, control.EnsureOptions{})
 	if ctx.Err() != nil {
 		return nil
 	}

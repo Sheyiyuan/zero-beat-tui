@@ -8,9 +8,9 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
@@ -19,7 +19,7 @@ import (
 	"github.com/sheyiyuan/zero-beat-core/app"
 	"github.com/sheyiyuan/zero-beat-core/bili"
 	"github.com/sheyiyuan/zero-beat-core/config"
-	"github.com/sheyiyuan/zero-beat-core/instance"
+	corecontrol "github.com/sheyiyuan/zero-beat-core/control"
 	"github.com/sheyiyuan/zero-beat-core/lyrics"
 	"github.com/sheyiyuan/zero-beat-core/netease"
 	"github.com/sheyiyuan/zero-beat-core/source"
@@ -27,14 +27,12 @@ import (
 	localsource "github.com/sheyiyuan/zero-beat-core/source/local"
 	"github.com/sheyiyuan/zero-beat-core/store"
 	syncpkg "github.com/sheyiyuan/zero-beat-core/sync"
-	"github.com/sheyiyuan/zero-beat-tui/internal/audio"
-	"github.com/sheyiyuan/zero-beat-tui/internal/control"
 	"github.com/sheyiyuan/zero-beat-tui/internal/keymap"
 	"github.com/sheyiyuan/zero-beat-tui/internal/tui"
 )
 
 // version 由发布流水线通过 -ldflags "-X main.version=..." 注入。
-var version = "0.7.0"
+var version = "1.0.0-dev"
 
 func main() {
 	if err := run(os.Args[1:]); err != nil {
@@ -104,6 +102,10 @@ func run(args []string) error {
 		return runRPC(fs.Args()[1:])
 	case "mcp":
 		return runMCP(fs.Args()[1:])
+	case "daemon":
+		return runDaemon(fs.Args()[1:])
+	case "stop":
+		return runStop(fs.Args()[1:])
 	default:
 		if strings.HasPrefix(cmd, "+") {
 			return runControl(fs.Args())
@@ -137,6 +139,8 @@ func usage(fs *flag.FlagSet) {
   zero events [选项]    读取播放事件（--after <游标> / --follow / --json）
   zero rpc <方法> [JSON] 调用运行中 TUI 的结构化接口
   zero mcp              通过标准输入输出提供运行中 TUI 的 MCP 工具
+  zero daemon [选项]    启动无头核心守护进程（--ws / --ws-token / --data-dir）
+  zero stop [选项]      优雅关闭正在运行的无头核心守护进程
   zero +<按键>          向运行中实例注入按键，例如 zero +space、zero +ctrl+a
   zero +type <文本>     向当前输入态灌入文本
   zero --version        打印版本
@@ -197,8 +201,9 @@ func newSources(st *store.Store) *source.Registry {
 
 func runTUI(args []string) error {
 	flags := flag.NewFlagSet("zero tui", flag.ContinueOnError)
-	ws := flags.Bool("ws", false, "开启本机 WebSocket")
-	origin := flags.String("ws-origin", "", "允许的浏览器 Origin")
+	ws := flags.Bool("ws", false, "开启本机 WebSocket（若后台核心尚未运行则透传给 daemon）")
+	origin := flags.String("ws-origin", "", "允许的浏览器 Origin（若后台核心尚未运行则透传给 daemon）")
+	dataDir := flags.String("data-dir", "", "数据目录（默认使用系统配置目录）")
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -208,50 +213,54 @@ func runTUI(args []string) error {
 	if flags.NArg() != 0 {
 		return fmt.Errorf("多余参数 %q", flags.Arg(0))
 	}
-	dir, err := config.DataDir()
+	dir, err := resolveDaemonDataDir(*dataDir)
 	if err != nil {
 		return err
 	}
-	lock, err := instance.Acquire(dir)
-	if err != nil {
-		return err
-	}
-	defer lock.Release()
 
-	st, err := openStore()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	ensureOpts := corecontrol.EnsureOptions{}
+	if *ws || strings.TrimSpace(*origin) != "" || strings.TrimSpace(*dataDir) != "" {
+		daemonArgs := []string{"daemon"}
+		if strings.TrimSpace(*dataDir) != "" {
+			daemonArgs = append(daemonArgs, "--data-dir", dir)
+		}
+		if *ws {
+			daemonArgs = append(daemonArgs, "--ws", "127.0.0.1:0")
+		}
+		if strings.TrimSpace(*origin) != "" {
+			daemonArgs = append(daemonArgs, "--ws-origin", strings.TrimSpace(*origin))
+		}
+		ensureOpts.Args = daemonArgs
+	}
+	if err := corecontrol.EnsureDaemon(ctx, dir, ensureOpts); err != nil {
+		return fmt.Errorf("连接后台核心失败: %w", err)
+	}
+
+	var st *store.Store
+	if strings.TrimSpace(*dataDir) != "" {
+		st, err = store.Open(filepath.Join(dir, "zero-beat.db"))
+	} else {
+		st, err = openStore()
+	}
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
-	engine, err := audio.New()
-	if err != nil {
-		return err
-	}
-	defer engine.Close()
-
 	var manager *syncpkg.Manager
 	if opts, err := syncpkg.DefaultOptions(st, app.LibraryRevision); err == nil {
 		manager = syncpkg.NewManager(syncpkg.NewClient(opts), syncpkg.ManagerOptions{})
 	}
-	model := tui.New(newSources(st), st, engine, manager)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	client := tui.NewDaemonClient(dir)
+	client.EnsureOpts = ensureOpts
+	defer client.Close()
+
+	model := tui.NewDaemonModel(newSources(st), st, manager, client)
 	model.UseContext(ctx)
 	p := tea.NewProgram(model)
-	rpc := control.NewRPC(p.Send, model.PlaybackEvents())
-	// 控制通道是开发期辅助能力，起不来不影响播放。
-	if srv, err := control.ListenRPC(dir, rpc); err == nil {
-		defer srv.Close()
-		go srv.Serve()
-	}
-	if *ws {
-		server, err := control.ListenWebSocket(dir, *origin, rpc)
-		if err != nil {
-			return fmt.Errorf("启动本机 WebSocket: %w", err)
-		}
-		defer server.Close()
-	}
 	_, err = p.Run()
 	return err
 }
@@ -435,8 +444,19 @@ func printThemeSummary(st *store.Store, path string) {
 	fmt.Println("生成 / 校验：zero theme --init | zero theme --check")
 }
 
-// runPlay 是最小可用的 headless 播放器，用来验证解析 + 解码 + 输出链路。
+// runPlay 通过 EnsureDaemon + player.play RPC 将播放委托给后台 zero daemon。
 func runPlay(input string) error {
+	dir, err := config.DataDir()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	if err := corecontrol.EnsureDaemon(ctx, dir, corecontrol.EnsureOptions{}); err != nil {
+		return fmt.Errorf("连接后台核心失败: %w", err)
+	}
+
 	st, err := openStore()
 	if err != nil {
 		return err
@@ -448,81 +468,57 @@ func runPlay(input string) error {
 	if err != nil {
 		return err
 	}
-	if !matched {
+
+	var params map[string]any
+	if matched {
+		params = map[string]any{
+			"track_ref": map[string]any{
+				"source":      ref.Source,
+				"external_id": ref.ExternalID,
+				"page":        ref.Page,
+				"cid":         strconv.FormatInt(ref.CID, 10),
+			},
+		}
+	} else if song, err := st.Song(input); err == nil {
+		params = map[string]any{"song_id": song.ID}
+	} else {
 		return fmt.Errorf("无法识别播放目标 %q", input)
 	}
 
-	engine, err := audio.New()
+	rawParams, err := json.Marshal(params)
 	if err != nil {
 		return err
 	}
-	defer engine.Close()
-
-	ctx := context.Background()
-	src := sources.Get(ref.Source)
-	if src == nil {
-		return fmt.Errorf("未知音源 %q", ref.Source)
-	}
-	track, stream, err := resolveDownload(ctx, src, ref, source.QualityAuto)
-	if err != nil {
-		return err
-	}
-
-	failures := make(chan error, 1)
-	done := make(chan struct{})
-	go func() {
-		for ev := range engine.Events() {
-			switch ev.Type {
-			case audio.EventEnded:
-				close(done)
-				return
-			case audio.EventFailed:
-				if ev.Err != nil {
-					failures <- ev.Err
-				}
-				return
-			}
-		}
-	}()
-
-	if err := engine.Play(ctx, audio.Stream{
-		URL:        stream.URL,
-		Headers:    stream.Headers,
-		Codec:      stream.Codec,
-		DurationMS: stream.Duration.Milliseconds(),
-		ExpiresAt:  stream.ExpiresAt,
-		Quality:    stream.Quality,
+	if err := corecontrol.CallRPC(ctx, dir, "player.play", rawParams, func(json.RawMessage) error {
+		return nil
 	}); err != nil {
 		return err
 	}
 
-	fmt.Printf("▶ %s — %s\n", track.Title, track.Artist)
-	fmt.Printf("  音轨 %s（%s）· %s\n", stream.Quality, stream.Codec, src.Name())
-
-	total := stream.Duration
-	if total == 0 {
-		total = time.Duration(track.Duration) * time.Second
+	var state struct {
+		Current *struct {
+			Title  string `json:"title"`
+			Artist string `json:"artist"`
+			Source string `json:"source"`
+		} `json:"current"`
 	}
-
-	sig := make(chan os.Signal, 1)
-	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-sig:
-			fmt.Println("\n已停止")
-			return nil
-		case <-done:
-			fmt.Println("\n播放结束")
-			return nil
-		case err := <-failures:
-			return err
-		case <-ticker.C:
-			fmt.Printf("\r%s / %s", formatDur(engine.Position()), formatDur(total))
+	_ = corecontrol.CallRPC(ctx, dir, "player.state", nil, func(reply json.RawMessage) error {
+		var resp struct {
+			Result json.RawMessage       `json:"result"`
+			Error  *corecontrol.RPCError `json:"error"`
 		}
+		if err := json.Unmarshal(reply, &resp); err != nil || resp.Error != nil {
+			return nil
+		}
+		_ = json.Unmarshal(resp.Result, &state)
+		return nil
+	})
+	if state.Current != nil && state.Current.Title != "" {
+		fmt.Printf("▶ %s — %s\n", state.Current.Title, state.Current.Artist)
+		return nil
 	}
+	fmt.Printf("▶ 已交由后台核心播放：%s\n", input)
+	return nil
 }
 
 func runLogin(name string) error {
@@ -582,18 +578,4 @@ func runLogin(name string) error {
 		}
 		time.Sleep(2 * time.Second)
 	}
-}
-
-func formatDur(d time.Duration) string {
-	if d < 0 {
-		d = 0
-	}
-	total := int(d.Round(time.Second) / time.Second)
-	h := total / 3600
-	m := (total % 3600) / 60
-	s := total % 60
-	if h > 0 {
-		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
-	}
-	return fmt.Sprintf("%d:%02d", m, s)
 }
