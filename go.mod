@@ -10,7 +10,7 @@ require (
 	github.com/ebitengine/oto/v3 v3.5.1
 	github.com/gorilla/websocket v1.5.3
 	github.com/modelcontextprotocol/go-sdk v1.4.0
-	github.com/sheyiyuan/zero-beat-core v0.8.1
+	github.com/sheyiyuan/zero-beat-core v1.0.0
 	github.com/skip2/go-qrcode v0.0.0-20200617195104-da1b6568686e
 	golang.org/x/term v0.44.0
 )
