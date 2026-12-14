@@ -37,7 +37,7 @@ func runDaemon(args []string) error {
 		return fmt.Errorf("多余参数 %q", fs.Arg(0))
 	}
 
-	dir, err := resolveDaemonDataDir(*dataDir)
+	dir, err := resolveDaemonDataDirReadOnly(*dataDir)
 	if err != nil {
 		return err
 	}
@@ -81,7 +81,7 @@ func runStop(args []string) error {
 		return fmt.Errorf("多余参数 %q", fs.Arg(0))
 	}
 
-	dir, err := resolveDaemonDataDir(*dataDir)
+	dir, err := resolveDaemonDataDirReadOnly(*dataDir)
 	if err != nil {
 		return err
 	}
@@ -106,4 +106,11 @@ func resolveDaemonDataDir(override string) (string, error) {
 		return trimmed, nil
 	}
 	return config.DataDir()
+}
+
+func resolveDaemonDataDirReadOnly(override string) (string, error) {
+	if trimmed := strings.TrimSpace(override); trimmed != "" {
+		return trimmed, nil
+	}
+	return config.DataDirPath()
 }

@@ -70,7 +70,7 @@ func runFrame(args []string) error {
 		return err
 	}
 
-	dir, err := config.DataDir()
+	dir, err := config.DataDirPath()
 	if err != nil {
 		return err
 	}
@@ -113,7 +113,7 @@ func runControl(args []string) error {
 	if name == "" {
 		return errors.New(controlUsage)
 	}
-	dir, err := config.DataDir()
+	dir, err := config.DataDirPath()
 	if err != nil {
 		return err
 	}

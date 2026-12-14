@@ -24,7 +24,7 @@ func runMCP(args []string) error {
 	if len(args) != 0 {
 		return errors.New(usage)
 	}
-	dir, err := config.DataDir()
+	dir, err := config.DataDirPath()
 	if err != nil {
 		return err
 	}
@@ -78,7 +78,7 @@ func newMCPServer(call mcpRPC) *mcp.Server {
 
 	// 播放状态、队列与事件（只读）
 	addMCPTool[empty](server, call, "player.state", "查看当前曲目、播放进度、队列摘要和事件游标。", true)
-	addMCPTool[mcpQueueInput](server, call, "player.queue", "分页查看队列、当前索引和队列版本。", true)
+	addMCPTool[mcpQueueInput](server, call, "player.queue", "分页查看队列、当前索引和队列版本；传 from_current=true 可直接从当前播放曲目开始查看后续排歌。", true)
 	addMCPTool[mcpEventInput](server, call, "events.read", "按游标补读播放、队列和歌单事件。", true)
 
 	// 内容、电台与浏览（只读）
@@ -91,8 +91,8 @@ func newMCPServer(call mcpRPC) *mcp.Server {
 
 	// 播放控制与队列管理
 	addMCPTool[mcpPlayInput](server, call, "player.play", "播放曲目、推荐条目、电台节目或指定队列项。", false)
-	addMCPTool[mcpSongInput](server, call, "player.enqueue", "将曲目或节目追加到播放队列。", false)
-	addMCPTool[mcpSongInput](server, call, "player.insert_next", "将曲目或节目排为下一首。", false)
+	addMCPTool[mcpQueueInsertInput](server, call, "player.enqueue", "将单首或批量曲目/节目（支持 items 数组按正序）追加到播放队列末尾。", false)
+	addMCPTool[mcpQueueInsertInput](server, call, "player.insert_next", "将单首或批量曲目/节目（支持 items 数组按传入正序）排在当前曲目之后。注意：shuffle 随机模式采用预洗牌队列，排在当前曲目后的多首曲目会严格按顺序连播，无需为保序切换播放模式。", false)
 	addMCPTool[empty](server, call, "player.pause", "暂停当前播放。", false)
 	addMCPTool[empty](server, call, "player.resume", "继续当前播放。", false)
 	addMCPTool[empty](server, call, "player.toggle", "切换播放或暂停状态。", false)
@@ -101,7 +101,7 @@ func newMCPServer(call mcpRPC) *mcp.Server {
 	addMCPTool[empty](server, call, "player.prev", "按当前播放模式切换上一首。", false)
 	addMCPSeekTool(server, call)
 	addMCPVolumeTool(server, call)
-	addMCPTool[mcpModeInput](server, call, "player.mode", "切换播放模式：list_loop、loop_one、shuffle 或 ordered。", false)
+	addMCPTool[mcpModeInput](server, call, "player.mode", "切换播放模式：list_loop、loop_one、shuffle 或 ordered。注意：退出 shuffle 模式会恢复洗牌前的原队列顺序，切勿为保序而把 shuffle 切走。", false)
 	addMCPTool[mcpQueueRemoveInput](server, call, "player.queue_remove", "按索引与队列版本从播放队列中移除指定曲目。", false)
 	addMCPTool[mcpQueueMoveInput](server, call, "player.queue_move", "按索引、偏移量与队列版本移动队列中的曲目位置。", false)
 	addMCPTool[empty](server, call, "player.queue_clear", "清空当前曲目之后的待播队列。", false)
@@ -117,7 +117,7 @@ func newMCPServer(call mcpRPC) *mcp.Server {
 	addMCPTool[mcpOpenLinkInput](server, call, "source.open_link", "解析音源链接或曲目 ID，返回对应的 track_ref 与曲目信息。", true)
 	addMCPTool[empty](server, call, "library.playlists", "列出本地曲库中的所有歌单。", true)
 	addMCPTool[mcpLibrarySongsInput](server, call, "library.songs", "分页查看指定歌单内的曲目列表。", true)
-	addMCPTool[mcpLibraryLyricsGetInput](server, call, "library.lyrics.get", "获取指定或当前播放曲目的本机缓存歌词，未命中时默认触发 Read-Through 拉取并缓存。", true)
+	addMCPTool[mcpLibraryLyricsGetInput](server, call, "library.lyrics.get", "获取指定或当前播放曲目的本机缓存歌词，未命中时默认触发 Read-Through 拉取并缓存。仅做歌词阅读/分析时推荐传 format=\"plain\" 节省上下文。", true)
 	addMCPTool[mcpLibraryTagsGetInput](server, call, "library.tags.get", "获取指定或当前播放曲目的结构化语义标签、摘要、纯音乐标记与能量等级。", true)
 	addMCPTool[mcpLibraryTagsSetInput](server, call, "library.tags.set", "为单首或批量曲目写入/更新结构化语义标签、摘要、纯音乐标记与能量等级。", false)
 	addMCPTool[mcpLibraryTagsUntaggedInput](server, call, "library.tags.untagged", "分页列出曲库或指定歌单中尚未打标的曲目列表。", true)
@@ -252,6 +252,12 @@ type mcpSongInput struct {
 	TrackRef *mcpTrackRef `json:"track_ref,omitempty" jsonschema:"来自搜索、推荐或电台节目列表的曲目引用"`
 }
 
+type mcpQueueInsertInput struct {
+	SongID   string         `json:"song_id,omitempty" jsonschema:"单曲入队时的曲目 ID（与 track_ref、items 互斥）"`
+	TrackRef *mcpTrackRef   `json:"track_ref,omitempty" jsonschema:"单曲入队时的曲目引用（与 song_id、items 互斥）"`
+	Items    []mcpSongInput `json:"items,omitempty" jsonschema:"批量入队/插队列表，按传入正序依次排列（与单曲参数互斥）"`
+}
+
 type mcpCommentsInput struct {
 	mcpSongInput
 	Page int `json:"page,omitempty" jsonschema:"页码，从 1 开始"`
@@ -363,8 +369,9 @@ type mcpLibraryPlaylistIDInput struct {
 }
 
 type mcpQueueInput struct {
-	Offset int `json:"offset,omitempty" jsonschema:"零基起始偏移"`
-	Limit  int `json:"limit,omitempty" jsonschema:"每页返回的队列项数量"`
+	Offset      int  `json:"offset,omitempty" jsonschema:"零基起始偏移；当 from_current 为 true 时表示相对于当前索引的偏移"`
+	Limit       int  `json:"limit,omitempty" jsonschema:"每页返回的队列项数量"`
+	FromCurrent bool `json:"from_current,omitempty" jsonschema:"为 true 时自动以当前播放曲目索引为起点，方便直接查看接下来要播的歌"`
 }
 
 type mcpEventInput struct {
@@ -374,6 +381,7 @@ type mcpEventInput struct {
 type mcpLibraryLyricsGetInput struct {
 	SongID string `json:"song_id,omitempty" jsonschema:"曲目 ID，省略时默认获取当前正在播放的曲目"`
 	Fetch  *bool  `json:"fetch,omitempty" jsonschema:"未命中本地歌词缓存时是否自动拉取并写入缓存，默认 true"`
+	Format string `json:"format,omitempty" jsonschema:"返回格式：plain（仅纯文本，推荐用于歌词阅读与鉴赏）、synced（仅带时间轴 LRC）或 both（默认）"`
 }
 
 type mcpLibraryTagsGetInput struct {

@@ -30,7 +30,7 @@ func runEvents(args []string) error {
 		return fmt.Errorf("多余参数 %q", fs.Arg(0))
 	}
 
-	dir, err := config.DataDir()
+	dir, err := config.DataDirPath()
 	if err != nil {
 		return err
 	}

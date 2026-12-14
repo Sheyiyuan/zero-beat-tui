@@ -34,7 +34,7 @@ func runRPC(args []string) error {
 		}
 	}
 
-	dir, err := config.DataDir()
+	dir, err := config.DataDirPath()
 	if err != nil {
 		return err
 	}
