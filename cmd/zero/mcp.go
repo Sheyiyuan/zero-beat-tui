@@ -111,12 +111,12 @@ func newMCPServer(call mcpRPC) *mcp.Server {
 	addMCPTool[mcpSettingsSetInput](server, call, "settings.set", "修改播放设置（muted/auto_gain/local_first/quality/comp_db/song_comp_db/sleep_minutes）。", false)
 
 	// 搜索、链接解析与曲库管理
-	addMCPTool[mcpSearchLocalInput](server, call, "search.local", "在本地曲库或指定歌单内按关键词分页搜索曲目。", true)
+	addMCPTool[mcpSearchLocalInput](server, call, "search.local", "在本地曲库或指定歌单内按关键词分页搜索曲目；浏览挑歌时推荐传 compact=true 精简输出。", true)
 	addMCPTool[mcpSearchQueryInput](server, call, "search.query", "在线搜索音源曲目，返回可播放的候选曲目与 track_ref。", true)
 	addMCPTool[mcpSearchSemanticInput](server, call, "search.semantic", "在本地曲库中按元数据、结构化标签、摘要与缓存歌词执行语义检索，返回含 song_id、track_ref 与歌词片段的命中条目。", true)
 	addMCPTool[mcpOpenLinkInput](server, call, "source.open_link", "解析音源链接或曲目 ID，返回对应的 track_ref 与曲目信息。", true)
 	addMCPTool[empty](server, call, "library.playlists", "列出本地曲库中的所有歌单。", true)
-	addMCPTool[mcpLibrarySongsInput](server, call, "library.songs", "分页查看指定歌单内的曲目列表。", true)
+	addMCPTool[mcpLibrarySongsInput](server, call, "library.songs", "分页查看指定歌单曲目，或传 sample=true 从指定歌单/全库（省略 playlist_id）随机抽样曲目；推荐传 compact=true 仅返回 id/title/artist/duration_ms 以防大列表撑爆上下文。", true)
 	addMCPTool[mcpLibraryLyricsGetInput](server, call, "library.lyrics.get", "获取指定或当前播放曲目的本机缓存歌词，未命中时默认触发 Read-Through 拉取并缓存。仅做歌词阅读/分析时推荐传 format=\"plain\" 节省上下文。", true)
 	addMCPTool[mcpLibraryTagsGetInput](server, call, "library.tags.get", "获取指定或当前播放曲目的结构化语义标签、摘要、纯音乐标记与能量等级。", true)
 	addMCPTool[mcpLibraryTagsSetInput](server, call, "library.tags.set", "为单首或批量曲目写入/更新结构化语义标签、摘要、纯音乐标记与能量等级。", false)
@@ -334,6 +334,7 @@ type mcpSearchLocalInput struct {
 	PlaylistID string `json:"playlist_id,omitempty" jsonschema:"可选歌单 ID，限定在指定歌单内搜索"`
 	Offset     int    `json:"offset,omitempty" jsonschema:"零基起始偏移"`
 	Limit      int    `json:"limit,omitempty" jsonschema:"每页返回的曲目数量，默认 50，最大 200"`
+	Compact    bool   `json:"compact,omitempty" jsonschema:"为 true 时仅返回 id、title、artist、duration_ms 精简字段，推荐浏览挑歌时启用"`
 }
 
 type mcpSearchQueryInput struct {
@@ -347,9 +348,11 @@ type mcpOpenLinkInput struct {
 }
 
 type mcpLibrarySongsInput struct {
-	PlaylistID string `json:"playlist_id" jsonschema:"歌单 ID"`
-	Offset     int    `json:"offset,omitempty" jsonschema:"零基起始偏移"`
-	Limit      int    `json:"limit,omitempty" jsonschema:"每页返回的曲目数量，默认 50，最大 200"`
+	PlaylistID string `json:"playlist_id,omitempty" jsonschema:"歌单 ID；当 sample 为 true 时可省略以从全库随机抽样"`
+	Offset     int    `json:"offset,omitempty" jsonschema:"零基起始偏移（sample 为 true 时忽略）"`
+	Limit      int    `json:"limit,omitempty" jsonschema:"返回数量，常规默认 50、sample 默认 30，最大 200"`
+	Compact    bool   `json:"compact,omitempty" jsonschema:"为 true 时仅返回 id、title、artist、duration_ms 精简字段，大幅减少上下文占用"`
+	Sample     bool   `json:"sample,omitempty" jsonschema:"为 true 时从指定歌单或全库随机抽样曲目，适合即兴荐歌或语义标签冷启动"`
 }
 
 type mcpLibraryCreateInput struct {
